@@ -207,11 +207,24 @@ def _extract_tables(pdf_path: str, stop_page: int,
     return tables
 
 
+def _cloud_cap_mb(max_download_mb: int) -> int:
+    """v2.0：云端模式把远程 PDF 下载硬上限收紧到 10MB（本地保持原值）。"""
+    try:
+        from cloud_guard import PDF_MAX_MB_CLOUD, is_cloud_mode
+
+        if is_cloud_mode():
+            return max(1, min(int(max_download_mb), int(PDF_MAX_MB_CLOUD)))
+    except ImportError:
+        pass
+    return int(max_download_mb)
+
+
 def parse_pdf_to_fulltext(pdf_source: Any, paper_key: str, storage: Any = None,
                           force: bool = False, max_download_mb: int = 20,
                           timeout: int = 15) -> Dict[str, Any]:
     """解析入口：本地路径 / bytes / OA PDF 链接三选一；已入库且未 force 时 0 重复解析。"""
     started = time.time()
+    max_download_mb = _cloud_cap_mb(max_download_mb)
     key = str(paper_key or "").strip()
     result: Dict[str, Any] = {"paper_key": key, "chunks": [], "tables": [], "warnings": [],
                               "cached": False, "pages": 0, "source": "", "elapsed_ms": 0}

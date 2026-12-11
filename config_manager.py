@@ -704,6 +704,14 @@ class ConfigManager:
     def _save(self) -> None:
         if not self._persist_path:
             return
+        try:  # v2.0：云端模式配置只留内存，绝不写 engine_config.json（防跨访客串配置）
+            from cloud_guard import is_cloud_mode
+
+            if is_cloud_mode():
+                logger.info("云端模式：配置仅保留在内存，不写 %s", self._persist_path)
+                return
+        except ImportError:
+            pass
         try:
             self._persist_path.parent.mkdir(parents=True, exist_ok=True)
             payload = {"version": 1, "config": self._config.model_dump()}

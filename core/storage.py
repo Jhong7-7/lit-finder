@@ -19,9 +19,12 @@ import math
 import os
 import re
 import sqlite3
+import tempfile
 import threading
 import time
+import uuid
 from array import array
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 SCHEMA_VERSION = "4"
@@ -702,3 +705,46 @@ def reset_storage_singleton() -> None:
         if _SINGLETON is not None:
             _SINGLETON.close()
         _SINGLETON = None
+
+
+# --------------------------------------------------------------------------- #
+# v2.0 Phase A：多访客会话隔离（每会话独立临时 SQLite，默认系统临时目录）
+# --------------------------------------------------------------------------- #
+def get_session_db_path(session_id: str, base_dir: Optional[Path] = None) -> Path:
+    """把一个会话映射到独立临时库：<base>/litfinder_sessions/<安全化 sid>.db。
+
+    sid 只保留字母数字与 -_（最长 64 位），非法输入回落随机 sid 防碰撞；
+    仅生成路径，不建库不写盘（目录惰性创建在 cleanup / 上层打开时进行）。
+    """
+    sid = re.sub(r"[^0-9A-Za-z_-]", "", str(session_id or "").strip())[:64]
+    if not sid:
+        sid = uuid.uuid4().hex[:16]
+    base = Path(base_dir) if base_dir else Path(tempfile.gettempdir()) / "litfinder_sessions"
+    return base / f"{sid}.db"
+
+
+def cleanup_stale_session_dbs(max_age_seconds: int = 7200,
+                              base_dir: Optional[Path] = None) -> int:
+    """清理超时未修改的会话库（.db / -wal / -shm），返回删除文件数。"""
+    base = Path(base_dir) if base_dir else Path(tempfile.gettempdir()) / "litfinder_sessions"
+    if not base.exists():
+        return 0
+    now = time.time()
+    removed = 0
+    try:
+        candidates = list(base.iterdir())
+    except OSError:
+        return 0
+    for item in candidates:
+        if not item.is_file():
+            continue
+        if not (item.name.endswith(".db") or item.name.endswith("-wal")
+                or item.name.endswith("-shm")):
+            continue
+        try:
+            if now - item.stat().st_mtime > max_age_seconds:
+                item.unlink()
+                removed += 1
+        except OSError:
+            pass  # 被占用 / 权限不足：跳过，不影响其他文件
+    return removed

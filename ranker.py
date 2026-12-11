@@ -645,13 +645,16 @@ class MockLLMClient:
 # --------------------------------------------------------------------------- #
 # Embedding
 # --------------------------------------------------------------------------- #
+_EMBED_MAX_RESPONSE_BYTES = 5 * 1024 * 1024  # 单次 /embeddings 响应体硬上限（v2.0）
+
+
 class Embedder:
     """双模向量器：远程语义（OpenAI 兼容 `/embeddings`）+ 本地哈希兜底。
 
     - 未配置 `api_key` / `base_url` / `model` 时走本地哈希（零依赖、可复现）；
     - 远程模式先查 SQLite `embedding_cache`（float32 BLOB），命中即 0 请求；
-    - 任一批次异常（超时 / 鉴权 / 条数或维度不符 / NaN、Inf）**整个实例降级**到哈希，
-      且**绝不把哈希向量写回 `embedding_cache`**，避免污染后续命中。
+    - 任一批次异常（超时 / 鉴权 / 条数或维度不符 / NaN、Inf / 响应超 5MB）**整个实例降级**
+      到哈希，且**绝不把哈希向量写回 `embedding_cache`**，避免污染后续命中。
     """
 
     def __init__(
@@ -757,13 +760,26 @@ class Embedder:
     async def _request(self, texts: Sequence[str]) -> np.ndarray:
         self.stats["remote_calls"] += 1
         async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.post(
-                self.base_url + "/embeddings",
+            async with client.stream(
+                "POST", self.base_url + "/embeddings",
                 headers={"Authorization": f"Bearer {self.api_key}"},
                 json={"model": self.model, "input": list(texts)},
-            )
-            resp.raise_for_status()
-            data = sorted(resp.json().get("data") or [], key=lambda x: x.get("index", 0))
+            ) as resp:
+                resp.raise_for_status()
+                # v2.0：响应体 5MB 硬上限 —— Content-Length 预检 + 流式分块读取超限即中止
+                declared = resp.headers.get("content-length")
+                if declared and declared.isdigit() and int(declared) > _EMBED_MAX_RESPONSE_BYTES:
+                    raise ValueError(f"Embedding 响应体 {int(declared)} 字节，超过 "
+                                     f"{_EMBED_MAX_RESPONSE_BYTES} 上限，已中止读取")
+                total, chunks = 0, []
+                async for piece in resp.aiter_bytes(65536):
+                    total += len(piece)
+                    if total > _EMBED_MAX_RESPONSE_BYTES:
+                        raise ValueError(f"Embedding 响应体超过 {_EMBED_MAX_RESPONSE_BYTES}"
+                                         f" 字节上限，已中止读取")
+                    chunks.append(piece)
+            payload = json.loads(b"".join(chunks).decode("utf-8", "replace"))
+        data = sorted(payload.get("data") or [], key=lambda x: x.get("index", 0))
         if len(data) != len(texts):
             raise ValueError(f"返回条数不匹配：{len(data)} != {len(texts)}")
         matrix = np.asarray([item.get("embedding") or [] for item in data], dtype=np.float32)

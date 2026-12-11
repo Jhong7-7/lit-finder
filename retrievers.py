@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 import unicodedata
@@ -45,16 +46,39 @@ _MASK_RULES = [
     (re.compile(r"(?i)(x-api-key[\"']?\s*[:=]\s*[\"']?)([^\s\"',}&]+)"), r"\1***"),
     # v1.6.1：EMBEDDING_API_KEY 与通用 api_key 一样必须遮蔽，且要覆盖大写环境变量写法
     (re.compile(r"(?i)(embedding[_-]?api[_-]?key[\"']?\s*[:=]\s*[\"']?)([^\s\"',}&]+)"), r"\1***"),
+    # v2.0：OWNER_PASSCODE 口令同样遮蔽（key=value / json 两种形态）
+    (re.compile(r"(?i)(owner[_-]?passcode[\"']?\s*[:=]\s*[\"']?)([^\s\"',}&]+)"), r"\1***"),
     (re.compile(r"(?i)(api[_-]?key[\"']?\s*[:=]\s*[\"']?)([^\s\"',}&]+)"), r"\1***"),
     (re.compile(r"(?i)(mailto[=:])([^\s&,]+)"), r"\1***"),
     (re.compile(r"([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})"), r"***@\2"),
 ]
 
+# v2.0：运行时密钥注册表（如访客 BYOK Key、st.secrets 里的口令）。
+# 只保存在模块内列表，供 mask_secrets 统一遮蔽；进程结束即消失，绝不落盘。
+_RUNTIME_SECRETS: List[str] = []
+
+
+def register_runtime_secrets(*keys: str) -> None:
+    """把运行期出现的密钥（访客 Key / 口令）加入统一遮蔽名单（>=6 字符才收）。"""
+    for item in keys or ():
+        text = str(item or "")
+        if len(text) >= 6 and text not in _RUNTIME_SECRETS:
+            _RUNTIME_SECRETS.append(text)
+
+
+def clear_runtime_secrets() -> None:
+    """清空运行时密钥注册表（会话结束 / 测试隔离用）。"""
+    _RUNTIME_SECRETS.clear()
+
 
 def mask_secrets(text: Any, secrets: Sequence[str] = ()) -> str:
-    """把密钥、邮箱等敏感串从诊断文本里抹掉。"""
+    """把密钥、口令、邮箱等敏感串从诊断文本里抹掉（含运行时注册的访客 Key）。"""
     s = "" if text is None else str(text)
-    for sec in secrets or ():
+    effective = list(secrets or ()) + list(_RUNTIME_SECRETS)
+    env_passcode = os.environ.get("OWNER_PASSCODE", "")
+    if env_passcode and len(env_passcode) >= 6:
+        effective.append(env_passcode)
+    for sec in effective:
         if sec and len(str(sec)) >= 6:
             s = s.replace(str(sec), "***")
     for pattern, repl in _MASK_RULES:
@@ -1843,15 +1867,19 @@ def _lookup_diag(diag: Diagnostics, extra: Optional[Dict[str, Any]] = None) -> D
 def _ensure_diag(diagnostics: Optional[Union[Diagnostics, Dict[str, Any]]]) -> Diagnostics:
     """统一 diagnostics 契约：Diagnostics 原样收下；dict / None 兼容转为 Diagnostics。
 
-    允许调用方（如 app.py）传 dict（含 notes / warnings 键）而不抛 AttributeError。
+    允许调用方（如 app.py）传 dict（含 notes / warnings 键）而不抛 AttributeError；
+    notes / warnings 若为 str 包成 [val]，绝不按字符迭代。
     """
     if diagnostics is None:
         return Diagnostics()
     if isinstance(diagnostics, Diagnostics):
         return diagnostics
     diag = Diagnostics()
-    for item in (diagnostics.get("notes") or []):
-        diag.note(str(item))
+    for key in ("notes", "warnings"):
+        raw = diagnostics.get(key) or []
+        items = [raw] if isinstance(raw, str) else list(raw)
+        for item in items:
+            diag.note(str(item))
     return diag
 
 
