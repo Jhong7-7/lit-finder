@@ -152,8 +152,9 @@ class FakeOA:
     async def resolve_seed(self, client, doi, title, diag=None):
         return None, None
 
-    async def by_keyword(self, client, query, filters, limit, diag=None):
+    async def by_keyword(self, client, query, filters, limit, diag=None, per_page_cap=None):
         CAPTURED["kw_limit"] = limit
+        CAPTURED["kw_per_page_cap"] = per_page_cap
         return fake_abs(3, "kw")
 
     async def by_title(self, client, title, filters, limit, diag=None):

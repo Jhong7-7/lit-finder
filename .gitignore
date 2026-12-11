@@ -24,6 +24,9 @@ smoke_*.json
 _probe*.py
 exports/
 
+# 配置中心落盘文件（本机运行参数，随环境而变，不入库）
+engine_config.json
+
 # 编辑器
 .vscode/
 .idea/

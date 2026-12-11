@@ -6,3 +6,9 @@ pandas>=2.2
 openai>=1.30
 python-dotenv>=1.0
 pymupdf>=1.24
+
+# 对外接口（v1.3）：FastAPI 服务 + MCP 工具壳
+fastapi>=0.110
+uvicorn>=0.30
+# 官方 mcp 包：1.x 为 FastMCP，2.x 更名为 MCPServer；mcp_server.py 已自适应两种版本
+mcp>=1.2

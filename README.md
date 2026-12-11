@@ -15,20 +15,27 @@
 | 单路容错 | 任一路超时/报错被捕获、记 warning、降级使用其余源，不整次崩溃 |
 | 增量精排 | Rocchio（`q + 0.7*mean(pos) - 0.5*mean(neg)`）重排后，仅对「新进入 Top N 且未评估」的文献补跑精排，复用缓存 |
 | 诊断脱敏 | `Diagnostics` 统一记录路由状态/HTTP 码/失败原因，密钥经 `mask_secrets()` 遮蔽后可一键复制 |
+| 配置不外泄 | `EngineConfig` 只有系数与开关；发给 LLM 的调参载荷仅含字段名与当前数值，不含 URL/DOI/密钥 |
 
 ## 目录结构
 
 ```
 app.py              Streamlit 三步界面 + 会话状态与版本戳
-schemas.py          Pydantic 模型（PaperCandidate / SearchPlan / PaperEvaluation / ResultRow）
-retrievers.py       三路召回、硬过滤漏斗、诊断、按需资源抓取
-ranker.py           粗排、增量精排、跨篇总结、BibTeX、URL 回填
+schemas.py          Pydantic 模型（PaperCandidate / SearchPlan / PaperEvaluation / ResultRow / 大纲）
+config_manager.py   统一配置中心：EngineConfig / 钳位补丁 / 撤销栈 / 自然语言转补丁
+retrievers.py       三路召回、硬过滤漏斗、诊断、分区召回、按需资源抓取
+ranker.py           粗排、增量精排、跨篇总结、分区精排、BibTeX、URL 回填
+exporters.py        GB/T 7714 与 APA 7 引文、对齐 .bib、带引文大纲 Markdown
 parser.py           上传文档双轨解析（DOI 轨道 / 正文轨道，PyMuPDF）
 report.py           选中文献报告拼装（Part1 总结 + Part2 真实链接）
 diagnostics.py      诊断构建与渲染（人话摘要 + 脱敏 JSON）
+api_server.py       对外 FastAPI 服务（127.0.0.1:8502，6 个端点）
+mcp_server.py       对外 MCP 工具壳（stdio，4 个工具）
 check_fixes.py      44 项基础回归
 check_upgrade.py    89 项增量回归（上传、参考方向、版本戳）
 check_resources.py  55 项资源抓取与总结回归
+check_outline.py    102 项分区配文献与引文回归
+check_v13.py        配置中心 + 双通道接口回归
 ```
 
 ## 快速开始
@@ -58,12 +65,67 @@ copy .env.example .env          # 填入 LLM_API_KEY 与 OPENALEX_EMAIL
 - **关联数据**：Europe PMC（`fullTextUrlList` + 全文 Data Availability 片段）→ 仓库 URL 正则（GitHub / GitLab / Zenodo / Figshare / Dryad / OSF / Kaggle / HuggingFace 等）→ 登录号模板拼接（`PRJNA`→BioProject、`PRJEB`→ENA、`GSE`→GEO、`NCT`→ClinicalTrials、`10.5281/zenodo.`→doi.org）
 - 所有链接均由代码层从文本提取或按模板拼接，**LLM 全程不参与**；单篇失败静默降级并写入诊断明细。
 
+## 配置中心与 AI 调参（v1.3）
+
+所有可调系数收拢到 `config_manager.EngineConfig`，并带硬边界（越界自动钳位、不报错）：
+
+| 字段 | 默认 | 安全范围 |
+|---|---|---|
+| `top_n` | 10 | 5 ~ 50 |
+| `target_per_section` | 5 | 1 ~ 15 |
+| `openalex_per_page` | 30 | 10 ~ 100（只改单页条数，总数上限不变、必要时自动翻页） |
+| `rocchio_pos_weight` / `rocchio_neg_weight` | 0.75 / 0.25 | 0.1 ~ 1.5 / 0.0 ~ 1.0 |
+| `extract_columns` | 通用科研 7 列 | 1 ~ 15 个 |
+| `year_min` / `year_max` | null（不限） | 1900 ~ 2030 |
+| `language` | null | ISO-639-1（`English` 会自动收敛成 `en`） |
+| `enable_s2` / `enable_pubmed` / `require_abstract` | true | 布尔 |
+
+- **单一数据源**：侧边栏与 Step 2 的年份/语言控件都读写在同一个 `EngineConfig` 上，改完立即反映到下一次召回。
+- **AI 调参**：侧边栏「🤖 AI 调参」输一句话（如 `精排上限改20，关掉S2，加一列开源代码`）→ 走 DeepSeek `json_object` 生成增量补丁；离线或 LLM 失败时用确定性正则兜底。改完显示 `top_n: 10 → 20 | enable_s2: True → False` 与钳位提示，可用「↩️ 撤销」回退（撤销栈最多 20 步）。
+- **落盘**：非敏感运行配置写入 `engine_config.json`（已在 `.gitignore` 排除；`LITFINDER_CONFIG_PERSIST=0` 可关闭）。
+
+## 对外接口（v1.3）
+
+### FastAPI（默认 `127.0.0.1:8502`）
+
+```bash
+.venv\Scripts\python.exe api_server.py     # 未配置 token 时仅允许本机调用
+```
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/health` | 存活探针 + 当前配置摘要 + 鉴权模式 |
+| GET | `/config` | 当前配置 + 每个字段的安全边界说明 |
+| PATCH | `/config` | `{"patch": {...}}` 精确改，或 `{"instruction": "..."}` 自然语言改 |
+| POST | `/config/undo` | 回退上一次配置修改 |
+| POST | `/search/seed` | 种子 DOI/标题/检索式 → 结构化结果 + 真实链接 + 诊断摘要 |
+| POST | `/search/outline` | 主题 → 大纲 + 分区配好的真实文献 + GB/T 7714 / APA 引文 |
+
+鉴权：`.env` 里 `LITFINDER_API_TOKEN` 留空时只允许本机（`127.0.0.1`）免密调用；配置后所有受保护端点必须带 `Authorization: Bearer <token>`，否则 `401`。
+
+```bash
+curl -X POST http://127.0.0.1:8502/search/seed ^
+  -H "Authorization: Bearer <token>" -H "Content-Type: application/json" ^
+  -d "{\"seed_doi\":\"10.1038/nature12373\",\"requirement\":\"活细胞温度测量方法\"}"
+```
+
+### MCP（stdio，4 个工具）
+
+```bash
+.venv\Scripts\python.exe mcp_server.py
+```
+
+暴露 `get_config` / `update_config` / `search_by_seed` / `search_by_outline`，内部直接复用 FastAPI 的同一套 runner。
+官方 `mcp` 包 1.x 为 `FastMCP`、2.x 更名为 `MCPServer`，`mcp_server.py` 做了自适应导入，两种版本都能跑（本机实测 2.3.0 / Python 3.10）。
+
 ## 自检
 
 ```bash
 .venv\Scripts\python.exe check_fixes.py      # 44 项
 .venv\Scripts\python.exe check_upgrade.py    # 89 项
 .venv\Scripts\python.exe check_resources.py  # 55 项
+.venv\Scripts\python.exe check_outline.py    # 102 项
+.venv\Scripts\python.exe check_v13.py        # 配置中心 + 双通道接口
 ```
 
 ## 已知环境限制

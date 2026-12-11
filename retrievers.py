@@ -348,15 +348,21 @@ class OpenAlexRetriever:
         filters: Dict[str, object],
         limit: int,
         diag: Optional[Diagnostics] = None,
+        per_page_cap: Optional[int] = None,
     ) -> List[PaperCandidate]:
         """关键词检索。
 
         OpenAlex 单页上限 200，因此优先一次性 `per-page=limit`（≤200）拿满，
         避免「一页 30 条」式的自我截断；只有当 limit > 200 时才用 cursor=*
         继续翻页（最多 2 页，防拖慢交互）。
+
+        per_page_cap：配置中心下发的单页条数（EngineConfig.openalex_per_page）。
+        它只限制「一次请求拿多少」，总量仍按 limit 由 cursor 补齐，因此调小它
+        不会丢召回，只会多几次往返。
         """
         limit = max(1, int(limit))
-        per_page = min(limit, OA_MAX_PER_PAGE)
+        cap = OA_MAX_PER_PAGE if per_page_cap is None else max(1, min(int(per_page_cap), OA_MAX_PER_PAGE))
+        per_page = min(limit, cap)
         params: Dict[str, Any] = {"search": query, "per-page": per_page}
         f = _oa_filter(filters)
         if f:
@@ -370,7 +376,7 @@ class OpenAlexRetriever:
         cursor = (data.get("meta") or {}).get("next_cursor")
         while cursor and len(out) < limit and pages < OA_MAX_PAGES:
             more_params = dict(params)
-            more_params["per-page"] = min(limit - len(out), OA_MAX_PER_PAGE)
+            more_params["per-page"] = min(limit - len(out), cap)
             more_params["cursor"] = cursor
             page_data, _page_rec = await self._get(
                 client,
@@ -951,6 +957,7 @@ async def retrieve_all(
     keywords: Sequence[str] = (),
     s2_query: str = "",
     diag: Optional[Diagnostics] = None,
+    keyword_per_page: Optional[int] = None,
 ) -> RetrievalBundle:
     limits = dict(
         limits or {"keyword": 100, "citations": 25, "references": 25, "title": 5, "s2": 10, "pubmed": 20}
@@ -1046,7 +1053,17 @@ async def retrieve_all(
 
         # Phase B：并发召回，每路独立容错
         kw, cites, refs = await asyncio.gather(
-            _safe("openalex_keyword", oa.by_keyword(client, query, filters, limits["keyword"], diag=diag)),
+            _safe(
+                "openalex_keyword",
+                oa.by_keyword(
+                    client,
+                    query,
+                    filters,
+                    limits["keyword"],
+                    diag=diag,
+                    per_page_cap=keyword_per_page,
+                ),
+            ),
             _safe("openalex_citations", oa.by_citations(client, oa_id or "", filters, limits["citations"], diag=diag)),
             _safe("openalex_references", oa.by_references(client, oa_id or "", filters, limits["references"], diag=diag)),
         )

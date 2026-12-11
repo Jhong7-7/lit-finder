@@ -719,9 +719,21 @@ class Ranking:
         self.coarse_scores = {c.internal_id: float(s) for c, s in self.pairs}
         self.scores = dict(self.coarse_scores)
 
-    def rocchio(self, pos_ids: Sequence[str], neg_ids: Sequence[str]) -> None:
-        """q_new = q_old + 0.7 * mean(v_pos) - 0.5 * mean(v_neg)"""
+    def rocchio(
+        self,
+        pos_ids: Sequence[str],
+        neg_ids: Sequence[str],
+        pos_weight: float = 0.7,
+        neg_weight: float = 0.5,
+    ) -> None:
+        """q_new = q_old + pos_weight * mean(v_pos) - neg_weight * mean(v_neg)
+
+        权重可由配置中心（EngineConfig.rocchio_pos_weight / neg_weight）下发，
+        默认值保持 v1.2 行为不变。
+        """
         q = self.query_vec.copy()
+        pos_w = float(pos_weight)
+        neg_w = float(neg_weight)
 
         def mean_vec(ids: Sequence[str]) -> Optional[np.ndarray]:
             vs = [self.vectors[i] for i in ids if i in self.vectors]
@@ -729,10 +741,10 @@ class Ranking:
 
         pos = mean_vec(pos_ids)
         if pos is not None:
-            q = q + 0.7 * pos
+            q = q + pos_w * pos
         neg = mean_vec(neg_ids)
         if neg is not None:
-            q = q - 0.5 * neg
+            q = q - neg_w * neg
         norm = np.linalg.norm(q)
         if norm > 0:
             q = q / norm

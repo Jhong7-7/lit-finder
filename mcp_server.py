@@ -1,0 +1,162 @@
+"""对外出口 2：MCP 工具壳（stdio）。
+
+四个工具与 FastAPI 端点一一对应，内部直接调用 `api_server.run_seed_search` /
+`run_outline_search`，所以网页、HTTP、MCP 三条入口共用同一条检索链路。
+
+兼容性说明
+----------
+官方 `mcp` 包在 2.x 把 `FastMCP` 重命名为 `MCPServer`（路径也变成
+`mcp.server.mcpserver`），1.x 则是 `mcp.server.fastmcp.FastMCP`。这里做自适应导入，
+两种版本都能跑；启动方式统一为 stdio：
+
+    python mcp_server.py
+
+在 Claude Desktop / 其它 MCP 客户端里的配置片段：
+
+    {
+      "mcpServers": {
+        "lit-finder": {
+          "command": "D:/litfinder/.venv/Scripts/python.exe",
+          "args": ["D:/litfinder/mcp_server.py"]
+        }
+      }
+    }
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+BASE = Path(__file__).resolve().parent
+sys.path.insert(0, str(BASE))
+
+try:  # mcp 1.x
+    from mcp.server.fastmcp import FastMCP  # type: ignore
+
+    MCP_FLAVOR = "1.x(FastMCP)"
+except (ImportError, ModuleNotFoundError):  # mcp 2.x：FastMCP 已更名为 MCPServer
+    from mcp.server.mcpserver import MCPServer as FastMCP  # type: ignore
+
+    MCP_FLAVOR = "2.x(MCPServer)"
+
+import api_server as api  # noqa: E402
+from config_manager import format_diff  # noqa: E402
+
+server = FastMCP("lit-finder")
+
+_FIELD_HINT = (
+    "可调字段：top_n(5-50)、target_per_section(1-15)、openalex_per_page(10-100)、"
+    "enable_s2、enable_pubmed、rocchio_pos_weight(0.1-1.5)、rocchio_neg_weight(0.0-1.0)、"
+    "extract_columns、add_extract_columns、remove_extract_columns、year_min、year_max、"
+    "language(ISO-639-1)、require_abstract。越界会被自动钳位并返回 warnings。"
+)
+
+
+def _dumps(payload: Any) -> str:
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+@server.tool()
+async def get_config() -> str:
+    """读取当前检索配置与各字段的安全边界。"""
+    config = api.manager.config
+    return _dumps(
+        {
+            "config": config.model_dump(),
+            "summary": config.summary_line(),
+            "bounds": api.describe_bounds(),
+            "undo_depth": api.manager.undo_depth(),
+            "hint": _FIELD_HINT,
+        }
+    )
+
+
+@server.tool()
+async def update_config(
+    patch: Optional[Dict[str, Any]] = None, instruction: Optional[str] = None
+) -> str:
+    """修改配置。`patch` 是精确字段补丁；`instruction` 是自然语言（如「精排上限改20，关掉S2」）。
+
+    两者二选一；越界值自动钳位，返回变更摘要与 warnings。
+    """
+    if patch is None and not (instruction or "").strip():
+        return _dumps({"ok": False, "error": "请提供 patch 或 instruction 之一"})
+    if patch is not None:
+        config, diff, warnings = api.manager.apply_patch(patch)
+        source = "patch"
+        notes: List[str] = []
+    else:
+        cfg = api.read_env()
+        patch_obj, notes, source = await api.nl_to_config_patch(
+            str(instruction), api.manager.config, llm=api.make_llm(cfg)
+        )
+        config, diff, warnings = api.manager.apply_patch(patch_obj)
+    return _dumps(
+        {
+            "ok": bool(diff),
+            "source": source,
+            "config": config.model_dump(),
+            "diff": diff,
+            "summary": format_diff(diff),
+            "warnings": list(warnings) + list(notes),
+        }
+    )
+
+
+@server.tool()
+async def search_by_seed(
+    seed_doi: str = "",
+    seed_title: str = "",
+    requirement: str = "",
+    query: str = "",
+    keywords: Optional[List[str]] = None,
+    reference_directions: Optional[List[str]] = None,
+    top_n: Optional[int] = None,
+) -> str:
+    """以文找文：按种子 DOI/标题（或检索式）召回并结构化精排，返回真实链接与诊断摘要。"""
+    payload = api.SeedSearchRequest(
+        seed_doi=seed_doi,
+        seed_title=seed_title,
+        requirement=requirement,
+        query=query,
+        keywords=list(keywords or []),
+        reference_directions=list(reference_directions or []),
+        top_n=top_n,
+    )
+    return _dumps(await api.run_seed_search(payload))
+
+
+@server.tool()
+async def search_by_outline(
+    topic: str,
+    paper_type: str = "学术综述",
+    split_by_outline: bool = True,
+    target_per_section: Optional[int] = None,
+    sections: Optional[List[Dict[str, Any]]] = None,
+) -> str:
+    """主题/大纲驱动分区配文献：返回大纲、按节配好的真实文献与 GB/T 7714 / APA 引文。"""
+    payload = api.OutlineSearchRequest(
+        topic=topic,
+        paper_type=paper_type,
+        split_by_outline=split_by_outline,
+        target_per_section=target_per_section,
+        sections=sections,
+    )
+    return _dumps(await api.run_outline_search(payload))
+
+
+def main() -> None:
+    transport = os.getenv("LITFINDER_MCP_TRANSPORT", "stdio").strip() or "stdio"
+    print(f"[lit-finder] MCP {MCP_FLAVOR}，transport={transport}", file=sys.stderr)
+    try:
+        server.run(transport=transport)
+    except TypeError:  # 某些版本 run() 不接受 transport 关键字
+        server.run()
+
+
+if __name__ == "__main__":
+    main()

@@ -56,6 +56,11 @@ from exporters import (  # noqa: E402
 from retrievers import Diagnostics, retrieve_all  # noqa: E402
 import ranker as rk  # noqa: E402  模块级引用：便于单测替换 fetch/summarize
 import retrievers as rv  # noqa: E402
+from config_manager import (  # noqa: E402
+    ConfigManager,
+    EngineConfig,
+    format_diff,
+)
 from schemas import (  # noqa: E402
     DIRECTION_COLUMN,
     DIRECTION_LABELS,
@@ -72,9 +77,12 @@ from schemas import (  # noqa: E402
 
 st.set_page_config(page_title="lit-finder · 以文找文", page_icon="📚", layout="wide")
 
+# 配置中心落盘位置（非敏感运行配置；已在 .gitignore 排除）
+CONFIG_FILE = BASE / "engine_config.json"
+
 # 会话状态版本：改动 SearchPlan / ResultRow 结构时必须 +1，
 # 否则旧会话里的旧类实例会让新代码直接抛 AttributeError。
-APP_STATE_VERSION = "2026-12-11.6"
+APP_STATE_VERSION = "2026-12-11.7"
 # 版本不一致时需要丢弃的状态键（含控件键，避免旧输入串到新流程）
 _VERSIONED_KEYS = (
     "plan", "bundle", "ranking", "rows", "eval_cache", "feedback", "last_counts",
@@ -86,6 +94,9 @@ _VERSIONED_KEYS = (
     "mode", "outline_plan", "outline_draft", "outline_rows", "outline_bundle",
     "outline_diag", "outline_counts", "topic_in", "paper_type_in", "split_in", "target_in",
     "cite_style_outline", "cite_style_seed", "of_ymin", "of_ymax", "of_abs",
+    # v1.3：配置中心与会话内的 AI 调参状态
+    "config_manager", "engine_config", "ai_instr", "ai_pending", "ai_result",
+    "cfg_top_n", "cfg_s2", "cfg_pubmed", "cfg_per_page",
 )
 
 
@@ -384,8 +395,82 @@ def on_preset_change() -> None:
     st.session_state["cols_area"] = "\n".join(PERSPECTIVES[key].extraction_columns)
 
 
+def get_config_manager() -> ConfigManager:
+    """配置中心单例：挂在 session_state，随会话版本一起重建。"""
+    mgr = st.session_state.get("config_manager")
+    if not isinstance(mgr, ConfigManager):
+        mgr = ConfigManager(persist_path=CONFIG_FILE)
+        if not CONFIG_FILE.exists():
+            # 首次创建：把 .env 的数据源开关播种进配置，保持与 v1.2 行为一致
+            mgr.seed(
+                {
+                    "enable_pubmed": os.getenv("ENABLE_PUBMED", "1") != "0",
+                    "extract_columns": list(
+                        PERSPECTIVES[st.session_state.get("preset", "general")].extraction_columns
+                    ),
+                }
+            )
+        st.session_state["config_manager"] = mgr
+    return mgr
+
+
+def sync_widgets_from_config(ec: EngineConfig) -> None:
+    """AI / 撤销生效后，把新配置写回各控件键。
+
+    必须在任何控件实例化之前调用（本函数在 init 阶段执行），否则 Streamlit 会抛
+    「widget 已实例化后禁止改 session_state」。
+    """
+    st.session_state["cfg_top_n"] = int(ec.top_n)
+    st.session_state["cfg_per_page"] = int(ec.openalex_per_page)
+    st.session_state["cfg_s2"] = bool(ec.enable_s2)
+    st.session_state["cfg_pubmed"] = bool(ec.enable_pubmed)
+    st.session_state["cols_area"] = "\n".join(ec.extract_columns)
+    st.session_state["target_in"] = int(ec.target_per_section)
+    st.session_state["f_ymin"] = int(ec.year_min or 0)
+    st.session_state["f_ymax"] = int(ec.year_max or 0)
+    st.session_state["f_abs"] = bool(ec.require_abstract)
+    st.session_state["f_lang"] = str(ec.language or "")
+    st.session_state["of_ymin"] = int(ec.year_min or 0)
+    st.session_state["of_ymax"] = int(ec.year_max or 0)
+    st.session_state["of_abs"] = bool(ec.require_abstract)
+
+
+def drain_ai_pending(manager: ConfigManager, cfg_now: Dict[str, object]) -> None:
+    """在上一次点击「应用 / 撤销」后、控件创建前，把待处理动作落成新配置。"""
+    pending = st.session_state.pop("ai_pending", None)
+    if not pending:
+        return
+    kind = str(pending.get("kind") or "apply")
+    if kind == "undo":
+        config, diff, warnings = manager.undo()
+        source = "undo"
+        summary = format_diff(diff)
+        ok = bool(diff)
+    else:
+        result = manager.apply_instruction_sync(
+            str(pending.get("instruction") or ""), llm=make_llm(cfg_now)
+        )
+        config = manager.config
+        diff = result.get("diff") or []
+        warnings = result.get("warnings") or []
+        summary = str(result.get("summary") or format_diff(diff))
+        source = str(result.get("source") or "offline")
+        ok = bool(diff)
+    sync_widgets_from_config(config)
+    st.session_state["ai_result"] = {
+        "source": source,
+        "ok": ok,
+        "summary": summary,
+        "warnings": list(warnings),
+        "config_line": config.summary_line(),
+    }
+
+
 init_state()
 cfg = read_config()
+ec_manager = get_config_manager()
+drain_ai_pending(ec_manager, cfg)
+ec: EngineConfig = ec_manager.config
 embedder = make_embedder(cfg)
 columns: List[str] = [line.strip() for line in str(st.session_state["cols_area"]).splitlines() if line.strip()]
 
@@ -412,9 +497,85 @@ with st.sidebar:
     st.markdown("---")
     st.subheader("数据源")
     st.checkbox("OpenAlex（主力，必开）", value=True, disabled=True)
-    use_s2 = st.checkbox("Semantic Scholar 相似推荐", value=True)
-    use_pubmed = st.checkbox("PubMed 补充召回", value=bool(cfg["pubmed"]))
-    top_n = st.slider("精排上限 Top N", 3, 30, 10)
+    # 控件全部以 EngineConfig 为单一数据源：先播种，再由控件值回写配置
+    seed_widget("cfg_s2", bool(ec.enable_s2))
+    use_s2 = st.checkbox("Semantic Scholar 相似推荐", key="cfg_s2")
+    seed_widget("cfg_pubmed", bool(ec.enable_pubmed))
+    use_pubmed = st.checkbox("PubMed 补充召回", key="cfg_pubmed")
+    seed_widget("cfg_top_n", int(ec.top_n))
+    top_n = st.slider("精排上限 Top N", 5, 50, key="cfg_top_n", help="进入结构化表格的文献条数（安全范围 5~50）")
+    seed_widget("cfg_per_page", int(ec.openalex_per_page))
+    per_page = st.number_input(
+        "OpenAlex 单页条数",
+        min_value=10,
+        max_value=100,
+        step=10,
+        key="cfg_per_page",
+        help="单次请求 per-page；总数上限不变，必要时自动翻页。",
+    )
+
+    # 控件 -> 配置回写（单向同步，保证配置始终等于界面实际生效值）
+    ec.enable_s2 = bool(use_s2)
+    ec.enable_pubmed = bool(use_pubmed)
+    ec.top_n = int(top_n)
+    ec.openalex_per_page = int(per_page)
+    _cols_now = [line.strip() for line in str(st.session_state.get("cols_area", "")).splitlines() if line.strip()]
+    if _cols_now:
+        ec.extract_columns = _cols_now
+    st.caption("生效配置：" + ec.summary_line())
+
+    st.markdown("---")
+    st.subheader("🤖 AI 调参")
+    st.caption(
+        "用一句话改配置：精排上限、每节篇数、数据源开关、年份/语言、抽取列增删。"
+        "改完点「应用」，改动摘要与钳位提示会显示在下方。"
+    )
+    st.text_area(
+        "调参指令",
+        key="ai_instr",
+        height=88,
+        placeholder="如：精排上限改20，关掉S2，加一列开源代码",
+    )
+    ai_col1, ai_col2 = st.columns(2)
+    with ai_col1:
+        if st.button("应用", type="primary", key="btn_ai_apply", width="stretch"):
+            if not str(st.session_state.get("ai_instr") or "").strip():
+                st.warning("请先写一句调参指令")
+            else:
+                st.session_state["ai_pending"] = {
+                    "kind": "apply",
+                    "instruction": str(st.session_state["ai_instr"]).strip(),
+                }
+                st.rerun()
+    with ai_col2:
+        if st.button(
+            "↩️ 撤销",
+            key="btn_ai_undo",
+            width="stretch",
+            disabled=not ec_manager.can_undo(),
+            help="回退上一次通过 AI 或接口生效的配置修改。",
+        ):
+            st.session_state["ai_pending"] = {"kind": "undo"}
+            st.rerun()
+
+    ai_result = st.session_state.get("ai_result")
+    if ai_result:
+        if ai_result.get("source") == "undo":
+            if ai_result.get("ok"):
+                st.info("已撤销：" + (ai_result.get("summary") or "配置已还原"))
+            else:
+                st.info(str((ai_result.get("warnings") or ["没有可撤销的修改"])[0]))
+        elif ai_result.get("ok"):
+            source = "LLM" if ai_result.get("source") == "llm" else "离线规则"
+            st.success(f"已应用（{source}）：" + (ai_result.get("summary") or "配置已更新"))
+        else:
+            st.info("本次指令没有产生变更。")
+        warnings = [w for w in (ai_result.get("warnings") or []) if w]
+        if warnings:
+            with st.expander(f"⚠️ 提示（{len(warnings)} 条）", expanded=not ai_result.get("ok")):
+                for item in warnings:
+                    st.markdown(f"- {item}")
+        st.caption("当前：" + str(ai_result.get("config_line") or ec.summary_line()))
 
     st.markdown("---")
     st.subheader("运行状态")
@@ -501,9 +662,13 @@ with tab_topic:
     with tc1:
         paper_type_in = st.selectbox("论文类型", PAPER_TYPES, key="paper_type_in")
     with tc2:
-        target_in = st.slider("每节目标文献数", 1, 10, 5, key="target_in")
+        seed_widget("target_in", int(ec.target_per_section))
+        target_in = st.slider("每节目标文献数", 1, 15, key="target_in")
     with tc3:
-        split_in = st.checkbox("按论文大纲分节配文献", value=True, key="split_in")
+        seed_widget("split_in", True)
+        split_in = st.checkbox("按论文大纲分节配文献", key="split_in")
+    # 每节目标数回写配置（接口侧 /search/outline 的默认值也取这一项）
+    ec.target_per_section = int(target_in)
     if st.button("🎯 生成写作大纲", type="primary", key="btn_outline_plan"):
         topic_text = str(topic_in).strip()
         if not topic_text:
@@ -638,15 +803,25 @@ if st.session_state["stage"] >= 2 and st.session_state.get("plan") is not None:
     llm_lang = str(hc.get("language") or "")
     c1, c2, c3, c4, c5 = st.columns(5)
     with c1:
-        f_ymin = st.number_input("年份下限(0=不限)", value=0, key="f_ymin")
+        seed_widget("f_ymin", int(ec.year_min or 0))
+        f_ymin = st.number_input("年份下限(0=不限)", min_value=0, max_value=2030, step=1, key="f_ymin")
     with c2:
-        f_ymax = st.number_input("年份上限(0=不限)", value=0, key="f_ymax")
+        seed_widget("f_ymax", int(ec.year_max or 0))
+        f_ymax = st.number_input("年份上限(0=不限)", min_value=0, max_value=2030, step=1, key="f_ymax")
     with c3:
-        f_abs = st.checkbox("必须有摘要", value=True, key="f_abs")
+        seed_widget("f_abs", bool(ec.require_abstract))
+        f_abs = st.checkbox("必须有摘要", key="f_abs")
     with c4:
-        f_lang = st.text_input("语言(如 en，留空=不限)", value="", key="f_lang")
+        seed_widget("f_lang", str(ec.language or ""))
+        f_lang = st.text_input("语言(如 en，留空=不限)", key="f_lang")
     with c5:
         f_minc = st.number_input("最少被引", value=0, key="f_minc")
+
+    # 硬条件控件 -> EngineConfig 回写（与侧边栏 AI 调参共用同一份配置）
+    ec.year_min = int(f_ymin) or None
+    ec.year_max = int(f_ymax) or None
+    ec.require_abstract = bool(f_abs)
+    ec.language = normalize_language(f_lang) if str(f_lang).strip() else None
 
     if llm_ymin or llm_ymax or llm_lang:
         st.caption(
@@ -699,21 +874,16 @@ if st.session_state["stage"] >= 2 and st.session_state.get("plan") is not None:
     st.caption(f"抽取列（左侧可改）：{'、'.join(columns) if columns else '未设置'}")
 
     if st.button("② 召回并精排", type="primary", key="btn_retrieve"):
-        filters: Dict[str, object] = {"require_abstract": f_abs}
-        if f_ymin:
-            filters["year_min"] = f_ymin
-        if f_ymax:
-            filters["year_max"] = f_ymax
-        if f_lang.strip():
-            filters["language"] = f_lang.strip()
+        # 硬条件统一来自 EngineConfig（上面的控件已回写），只额外补「最少被引」
+        filters: Dict[str, object] = ec.hard_filters()
         if f_minc:
-            filters["min_citations"] = f_minc
+            filters["min_citations"] = int(f_minc)
         plan.query = plan_query
         plan.hard_filters = filters
         _plan_set(plan, "anchor_focus", plan_anchor.strip())
         _plan_set(plan, "ignore_context", plan_ignore.strip())
         _plan_set(plan, "hyde_anchor_text", plan_hyde.strip())
-        base_columns = columns or plan.extraction_columns
+        base_columns = ec.effective_columns(columns or plan.extraction_columns)
         eval_columns = with_direction_column(base_columns, plan_dirs)
         plan.extraction_columns = eval_columns
 
@@ -726,14 +896,15 @@ if st.session_state["stage"] >= 2 and st.session_state.get("plan") is not None:
                         filters=filters,
                         email=str(cfg["email"]),
                         s2_key=str(cfg["s2_key"]),
-                        enable_s2=bool(use_s2),
-                        enable_pubmed=bool(use_pubmed),
+                        enable_s2=bool(ec.enable_s2),
+                        enable_pubmed=bool(ec.enable_pubmed),
                         seed_doi=st.session_state["submitted_doi"] or None,
                         seed_title=st.session_state["submitted_title"] or None,
                         reference_directions=plan_dirs,
                         keywords=list(getattr(plan, "keywords", []) or []),
                         s2_query=_s2_core_query(plan, plan_query),
                         limits={"keyword": 100, "citations": 25, "references": 25, "title": 5, "s2": 10, "pubmed": 20},
+                        keyword_per_page=int(ec.openalex_per_page),
                     )
                 )
             with st.spinner("Embedding 粗排 + LLM 结构化精排…"):
@@ -750,7 +921,7 @@ if st.session_state["stage"] >= 2 and st.session_state.get("plan") is not None:
                         eval_columns,
                         make_llm(cfg),
                         cache,
-                        int(top_n),
+                        int(ec.top_n),
                         error_log=llm_errors,
                         anchor_focus=_plan_get(plan, "anchor_focus", ""),
                         ignore_context=_plan_get(plan, "ignore_context", ""),
@@ -905,7 +1076,12 @@ if (
                         try:
                             with st.spinner("本地 Rocchio 重排 + 增量精排（不重复请求外部学术 API）…"):
                                 ranking = st.session_state["ranking"]
-                                ranking.rocchio(pos, neg)
+                                ranking.rocchio(
+                                    pos,
+                                    neg,
+                                    pos_weight=float(ec.rocchio_pos_weight),
+                                    neg_weight=float(ec.rocchio_neg_weight),
+                                )
                                 reranked = asyncio.run(
                                     fine_rank_incremental(
                                         ranking,
@@ -913,7 +1089,7 @@ if (
                                         display_columns,
                                         make_llm(cfg),
                                         st.session_state["eval_cache"],
-                                        int(top_n),
+                                        int(ec.top_n),
                                         error_log=rerank_errors,
                                         anchor_focus=getattr(plan_obj, "anchor_focus", "") or "",
                                         ignore_context=getattr(plan_obj, "ignore_context", "") or "",
@@ -937,8 +1113,10 @@ if (
                             st.rerun()
             with c2:
                 st.caption(
-                    "Rocchio：q_new = q_old + 0.7 × mean(v_pos) − 0.5 × mean(v_neg)。"
-                    "仅对『新进入 Top N 且尚未评估』的文献补跑 LLM 精排。"
+                    "Rocchio：q_new = q_old + "
+                    f"{float(ec.rocchio_pos_weight):g} × mean(v_pos) − "
+                    f"{float(ec.rocchio_neg_weight):g} × mean(v_neg)"
+                    "（权重可在左侧 AI 调参中修改）。仅对『新进入 Top N 且尚未评估』的文献补跑 LLM 精排。"
                 )
 
             st.markdown("---")
@@ -1135,11 +1313,18 @@ if st.session_state.get("mode") == "outline" and st.session_state["stage"] >= 2:
         with filter_col:
             oc1, oc2, oc3 = st.columns(3)
             with oc1:
-                of_ymin = st.number_input("年份下限(0=不限)", min_value=0, max_value=2100, value=0, key="of_ymin")
+                seed_widget("of_ymin", int(ec.year_min or 0))
+                of_ymin = st.number_input(
+                    "年份下限(0=不限)", min_value=0, max_value=2030, step=1, key="of_ymin"
+                )
             with oc2:
-                of_ymax = st.number_input("年份上限(0=不限)", min_value=0, max_value=2100, value=0, key="of_ymax")
+                seed_widget("of_ymax", int(ec.year_max or 0))
+                of_ymax = st.number_input(
+                    "年份上限(0=不限)", min_value=0, max_value=2030, step=1, key="of_ymax"
+                )
             with oc3:
-                of_abs = st.checkbox("必须有摘要", value=True, key="of_abs")
+                seed_widget("of_abs", bool(ec.require_abstract))
+                of_abs = st.checkbox("必须有摘要", key="of_abs")
 
         if st.button("🚀 按大纲召回并配文献", type="primary", key="btn_outline_run"):
             if not draft:
@@ -1177,11 +1362,11 @@ if st.session_state.get("mode") == "outline" and st.session_state["stage"] >= 2:
                         sections=sections,
                         global_pubmed_keywords=global_kw,
                     )
-                    filters: Dict[str, object] = {"require_abstract": of_abs}
-                    if of_ymin:
-                        filters["year_min"] = int(of_ymin)
-                    if of_ymax:
-                        filters["year_max"] = int(of_ymax)
+                    # 硬条件统一来自 EngineConfig（含年份 / 必须有摘要 / 语言）
+                    ec.year_min = int(of_ymin) or None
+                    ec.year_max = int(of_ymax) or None
+                    ec.require_abstract = bool(of_abs)
+                    filters: Dict[str, object] = ec.hard_filters()
                     llm_errors: List[Dict[str, Any]] = []
                     try:
                         with st.spinner("分区召回（OpenAlex 每节 1~2 次 + PubMed/S2 全局补漏）…"):
@@ -1190,10 +1375,10 @@ if st.session_state.get("mode") == "outline" and st.session_state["stage"] >= 2:
                                     run_plan,
                                     email=str(cfg["email"]),
                                     s2_key=str(cfg["s2_key"]),
-                                    enable_s2=bool(use_s2),
-                                    enable_pubmed=bool(use_pubmed),
+                                    enable_s2=bool(ec.enable_s2),
+                                    enable_pubmed=bool(ec.enable_pubmed),
                                     filters=filters,
-                                    per_section_page=30,
+                                    per_section_page=int(ec.openalex_per_page),
                                     global_s2=10,
                                     global_pubmed=20,
                                 )
