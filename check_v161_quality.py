@@ -20,6 +20,7 @@ F. 工程卫生：SQL 只在 core/storage.py、0 密钥、无 PDF/DB 入库、�
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import os
 import shutil
@@ -180,6 +181,26 @@ r_inst = asyncio.run(lookup_papers_batch([f"doi:{LOCAL_DOI}"], storage=store,
 check("直查兼容 Diagnostics 实例（同一对象累计诊断）",
       r_inst["count"] == 1 and len(diag_inst.notes) >= 1
       and r_inst["diagnostics"]["notes"] == diag_inst.notes, str(diag_inst.notes)[:80])
+
+# 热修复回归（v1.6.1-hotfix2）：render_lookup_tab 引文渲染链 —— GB/T 7714 / APA 7 / BibTeX 对直查结果输出非空，绝不抛 NameError/TypeError
+from exporters import apa_entry, gbt7714_entry, to_bibtex_aligned  # noqa: E402
+_c0 = r_title["candidates"][0]
+cite_row = ResultRow(internal_id=str(_c0["paper_key"]), title=str(_c0["title"]),
+                     year=_c0.get("year"), journal=str(_c0.get("journal") or ""),
+                     authors=list(_c0.get("authors") or []),
+                     doi=str(_c0.get("doi") or "") or None,
+                     landing_url=str(_c0.get("landing_url") or ""))
+gb = gbt7714_entry(cite_row, 1)
+ap = apa_entry(cite_row, 1)
+bib = to_bibtex_aligned([cite_row])
+check("GB/T 7714 / APA 7 / BibTeX 引文链对直查结果非空输出且含题名",
+      bool(gb.strip()) and bool(ap.strip()) and bool(bib.strip())
+      and _c0["title"][:20] in gb and _c0["title"][:20] in ap and _c0["title"][:20] in bib,
+      f"gbt={len(gb)}, apa={len(ap)}, bib={len(bib)}")
+check("app.py 已导入 gbt7714_entry / apa_entry（无 NameError 潜伏）",
+      hasattr(importlib.import_module("exporters"), "gbt7714_entry")
+      and hasattr(importlib.import_module("exporters"), "apa_entry")
+      and "gbt7714_entry" in Path("app.py").read_text(encoding="utf-8"), "")
 
 # 直查结果构造 ResultRow 后进 M4 雷达（离线），不抛异常
 low_cand = r_low["candidates"][0]

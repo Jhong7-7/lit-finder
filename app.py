@@ -50,7 +50,9 @@ from report import (  # noqa: E402
 from exporters import (  # noqa: E402
     STYLE_KEYS,
     STYLE_LABELS,
+    apa_entry,
     build_outline_markdown,
+    gbt7714_entry,
     outline_stats,
     reference_list,
     snowball_caption,
