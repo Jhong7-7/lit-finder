@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import sys
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -38,7 +39,23 @@ from ranker import (  # noqa: E402
     to_bibtex,
 )
 from diagnostics import build_diagnosis, diagnose_text  # noqa: E402
-from core.storage import StorageError, get_storage, make_paper_key  # noqa: E402
+from core.storage import (  # noqa: E402
+    StorageError,
+    cleanup_stale_session_dbs,
+    get_session_db_path,
+    get_storage,
+    make_paper_key,
+)
+from cloud_guard import (  # noqa: E402  v2.0：云端双模式鉴权与配额（纯逻辑）
+    RuntimeAuth,
+    check_pdf_quota,
+    evict_pdf_uploads,
+    is_cloud_mode,
+    pdf_session_quota,
+    resolve_runtime_auth,
+    validate_public_api_base,
+    verify_owner_passcode,
+)
 from core import analyzer as academic  # noqa: E402  模块级引用：便于单测替换雷达/体检入口
 from parser import ParsedDocument, parse_document  # noqa: E402
 from report import (  # noqa: E402
@@ -190,6 +207,37 @@ def read_config(engine_cfg: Any = None) -> Dict[str, object]:
     }
 
 
+def apply_auth_to_config(cfg: Dict[str, object], auth: RuntimeAuth) -> Dict[str, object]:
+    """v2.0：把鉴权结果显式合入运行时配置（Key 仅存本会话内存，绝不写 os.environ）。
+
+    本地模式零改动（Key 仍来自 .env）；云端 owner / guest_byok 用 auth 里的 Key
+    覆盖；guest_free 的 Key 保持为空串，LLM 功能走 llm_gate() 友好拦截。
+    """
+    if auth.role == "local":
+        return cfg
+    if auth.llm_api_key:
+        cfg["llm_key"] = auth.llm_api_key
+        cfg["llm_base"] = (auth.llm_api_base or str(cfg.get("llm_base") or "")
+                           or "https://api.deepseek.com").rstrip("/")
+    if auth.embedding_api_key:
+        cfg["emb_key"] = auth.embedding_api_key
+        cfg["emb_base"] = (auth.embedding_api_base or str(cfg.get("emb_base") or "")).rstrip("/")
+    return cfg
+
+
+def llm_gate(feature: str) -> bool:
+    """云端 guest_free 模式拦截付费 LLM 功能并渲染解锁提示；返回 True = 放行。"""
+    if not (CLOUD_MODE and auth.role == "guest_free"):
+        return True
+    st.warning(
+        f"🔒 **{feature}** 需要 LLM Key，当前为 🆓 免费直查模式。\n\n"
+        "解锁方式（二选一）：① 站长在左侧「🔑 站长口令解锁」输入口令；"
+        "② 在左侧「🧩 访客自备 API Key」填入自己的 Key。\n\n"
+        "0-LLM 功能不受影响：🔎 精准查单篇、🕸️ 引文滚雪球、📚 本地库检索均可正常使用。"
+    )
+    return False
+
+
 def make_llm(cfg: Dict[str, object]):
     if cfg["llm_key"]:
         return LLMClient(
@@ -223,6 +271,16 @@ def cached_parse(filename: str, data: bytes) -> ParsedDocument:
     return parse_document(data, filename)
 
 
+def _parse_uploaded(filename: str, data: bytes) -> Optional[ParsedDocument]:
+    """上传解析的 UI 兜底封装：解析异常不拖垮整页（v2.0 Phase B 提取复用）。"""
+    try:
+        return cached_parse(filename, data)
+    except Exception as exc:  # noqa: BLE001
+        st.session_state["parsed"] = None
+        st.error(f"解析失败：{type(exc).__name__}: {exc}")
+        return None
+
+
 def display_frame(records: List[Dict[str, Any]]) -> pd.DataFrame:
     """把诊断记录转成纯字符串表。
 
@@ -241,6 +299,103 @@ def display_frame(records: List[Dict[str, Any]]) -> pd.DataFrame:
                 item[key] = str(value)
         rows.append(item)
     return pd.DataFrame(rows)
+
+
+def _card_meta(row: Any) -> str:
+    """卡片头部的元信息串：年份 · 期刊 · 被引徽章。"""
+    year = getattr(row, "year", None) or "年份未标注"
+    journal = str(getattr(row, "journal", "") or "")
+    cited = int(getattr(row, "cited_by_count", 0) or 0)
+    bits = [str(year)]
+    if journal:
+        bits.append(journal[:40])
+    line = " · ".join(bits)
+    if cited > 0:
+        line += f" · 📊 被引 {cited}"
+    return line
+
+
+def _outline_selected_ids() -> Optional[set]:
+    """主题大纲卡片模式下收集「纳入」勾选的 internal_id；未勾选返回 None（自动 Top 5）。"""
+    ids = {
+        str(key).split("_sel_", 1)[1]
+        for key in st.session_state
+        if str(key).startswith("card_out_") and "_sel_" in str(key)
+        and bool(st.session_state[key])
+    }
+    return ids or None
+
+
+def render_paper_cards(rows_shown: List[Any], display_columns: List[str], key_prefix: str,
+                       selectable: bool = True) -> Any:
+    """📱 手机卡片视图（v2.0）：窄屏友好的逐篇卡片渲染。
+
+    selectable=True（以文找文模式）：每卡带 导出/👍/👎 勾选框，返回与桌面表格
+    同构的 DataFrame（internal_id + 三列 bool），下游导出与 M2/M3/M4 联动零改动。
+    selectable=False（主题大纲模式）：每卡带「纳入」勾选框，返回勾选的 internal_id 集合
+    （联动 M2/M3/M4 的 selected_ids）。每卡含前 4 项非空抽取结论（其余折叠）、
+    真实 DOI / OA PDF 直链、单篇 GB/T 7714 引文复制。
+    """
+    from ranker import NOT_MENTIONED  # 局部导入避免顶层循环依赖
+
+    picked_ids: set = set()
+    records: List[Dict[str, Any]] = []
+    for idx, row in enumerate(rows_shown, 1):
+        iid = str(row.internal_id)
+        with st.container(border=True):
+            st.markdown(f"**{idx}. {row.title}**")
+            st.caption(_card_meta(row))
+            ext: Dict[str, str] = dict(getattr(row, "extracted", {}) or {})
+            items = [
+                (col, str(val)) for col, val in ext.items()
+                if str(val).strip() and str(val) != NOT_MENTIONED and col in display_columns
+            ] or [
+                (col, str(ext.get(col, ""))) for col in display_columns
+                if str(ext.get(col, "")).strip() and str(ext.get(col, "")) != NOT_MENTIONED
+            ]
+            for col, val in items[:4]:
+                st.markdown(f"<small><b>{col}</b>：{val[:120]}</small>", unsafe_allow_html=True)
+            if len(items) > 4:
+                with st.expander(f"其余 {len(items) - 4} 项结论"):
+                    for col, val in items[4:]:
+                        st.markdown(f"<small><b>{col}</b>：{val[:120]}</small>", unsafe_allow_html=True)
+            links: List[str] = []
+            if getattr(row, "oa_pdf_url", None):
+                links.append(f"📄 [原文 PDF]({row.oa_pdf_url})")
+            doi = str(getattr(row, "doi", "") or "")
+            landing = str(getattr(row, "landing_url", "") or "")
+            if doi:
+                links.append(f"🔗 [DOI:{doi}](https://doi.org/{doi})")
+            elif landing:
+                links.append(f"🔗 [落地页]({landing})")
+            if links:
+                st.markdown("　".join(links))
+            with st.expander("📎 引文（GB/T 7714）"):
+                st.code(gbt7714_entry(row, idx), language=None)
+            if selectable:
+                ec1, ec2, ec3 = st.columns(3)
+                with ec1:
+                    exp = st.checkbox("导出", key=f"{key_prefix}_exp_{iid}")
+                with ec2:
+                    up = st.checkbox("👍", key=f"{key_prefix}_up_{iid}")
+                with ec3:
+                    down = st.checkbox("👎", key=f"{key_prefix}_dn_{iid}")
+                records.append({"internal_id": iid, "导出": bool(exp), "👍": bool(up), "👎": bool(down)})
+                if exp:
+                    picked_ids.add(iid)
+            else:
+                if st.checkbox("✅ 纳入下方 M2/M3/M4 分析", key=f"{key_prefix}_sel_{iid}"):
+                    picked_ids.add(iid)
+    if selectable:
+        import pandas as _pd
+
+        frame = _pd.DataFrame(
+            records or [{"internal_id": "", "导出": False, "👍": False, "👎": False}]
+        )
+        for box in ("导出", "👍", "👎"):
+            frame[box] = frame[box].astype(bool)
+        return frame
+    return picked_ids
 
 
 def render_summary_report(state: Dict[str, Any], user_need: str) -> None:
@@ -491,11 +646,32 @@ def render_deep_extract_block(rows: List[Any], selected_ids: Optional[set], key_
             row = next((r for r in target_rows if str(getattr(r, "internal_id", "")) == target_id), None)
             if row is not None:
                 paper_key = make_paper_key(_row_paper_payload(row))
-                st.session_state["pdf_uploads"][paper_key] = upload.getvalue()
-                st.caption(f"已挂载 → `{paper_key}`，下次点击抽表时解析。")
+                data = upload.getvalue()
+                kept, dropped, notice = evict_pdf_uploads(
+                    list((st.session_state.get("pdf_uploads") or {}).items()),
+                    (paper_key, data),
+                    cloud=CLOUD_MODE,
+                )
+                if not kept or (kept[-1][0] != paper_key):
+                    st.error(notice)  # 单文件超限被拒：未挂载
+                else:
+                    st.session_state["pdf_uploads"] = dict(kept)
+                    if dropped:
+                        st.warning(notice)
+                    else:
+                        st.caption(notice)
+                    st.caption(f"已挂载 → `{paper_key}`，下次点击抽表时解析。")
         uploaded = st.session_state.get("pdf_uploads") or {}
         if uploaded:
-            st.caption(f"当前会话已补传 {len(uploaded)} 份 PDF。")
+            _total_mb = sum(len(v) for v in uploaded.values()) / (1024 * 1024)
+            _quota = pdf_session_quota(cloud=CLOUD_MODE)
+            st.caption(f"当前会话已补传 {len(uploaded)} 份 PDF，共 {_total_mb:.1f}MB"
+                       f"（配额：{_quota['max_files']:.0f} 份 / {_quota['max_total_mb']:.0f}MB"
+                       f"{'，超限自动 FIFO 淘汰' if CLOUD_MODE else ''}）。")
+            if st.button("🧹 清空已缓存 PDF", key=f"btn_clear_pdf_{key_prefix}", width="stretch"):
+                st.session_state["pdf_uploads"] = {}
+                st.success("已清空本次会话补传的全部 PDF 字节。")
+                st.rerun()
 
     clicked = st.button(
         "🔬 全文深度抽表与句级溯源（限勾选 ≤5 篇）",
@@ -504,6 +680,8 @@ def render_deep_extract_block(rows: List[Any], selected_ids: Optional[set], key_
     )
     if clicked:
         cols = [str(c) for c in (st.session_state.get("eval_columns") or columns) if str(c).strip()]
+        if not llm_gate("全文深度抽表与句级溯源"):
+            cols = []
         if not cols:
             st.warning("抽取列为空：请先在 Step 1 配置抽取列。")
         else:
@@ -617,22 +795,25 @@ def render_conflict_radar_block(rows: List[Any], selected_ids: Optional[set], ke
         "⚖️ 学术共识与冲突雷达（限勾选 ≤8 篇）", key=f"btn_radar_{key_prefix}", width="stretch",
         help="勾选文献的核心结论压缩成 ≤150 词/篇 → 1 次模型分析 → 编号回填真实元数据；未勾选自动取 Top 5。")
     if clicked:
-        diag: Dict[str, Any] = {"warnings": []}
-        topic = str(st.session_state.get("submitted_req") or st.session_state.get("topic_in") or "").strip()
-        try:
-            with st.spinner("压缩证据 → 单次模型分析 → 编号核验回填…"):
-                result = asyncio.run(academic.analyze_consensus_and_conflicts(
-                    [_analysis_payload(row) for row in targets], storage, topic=topic,
-                    diagnostics=diag, llm=make_llm(cfg)))
-        except Exception as exc:  # noqa: BLE001 - UI 兜底，失败不污染旧结果
-            st.session_state["conflict_radar"] = None
-            st.error(f"共识雷达失败：{type(exc).__name__}: {exc}")
+        if not llm_gate("学术共识与冲突雷达"):
+            diag = {}
         else:
-            st.session_state["conflict_radar"] = dict(
-                result=result, auto=auto_pick,
-                note=f"未勾选文献，已自动取当前结果 Top {len(targets)}。" if auto_pick
-                else f"以勾选的 {len(targets)} 篇为分析样本。")
-            st.rerun()
+            diag: Dict[str, Any] = {"warnings": []}
+            topic = str(st.session_state.get("submitted_req") or st.session_state.get("topic_in") or "").strip()
+            try:
+                with st.spinner("压缩证据 → 单次模型分析 → 编号核验回填…"):
+                    result = asyncio.run(academic.analyze_consensus_and_conflicts(
+                        [_analysis_payload(row) for row in targets], storage, topic=topic,
+                        diagnostics=diag, llm=make_llm(cfg)))
+            except Exception as exc:  # noqa: BLE001 - UI 兜底，失败不污染旧结果
+                st.session_state["conflict_radar"] = None
+                st.error(f"共识雷达失败：{type(exc).__name__}: {exc}")
+            else:
+                st.session_state["conflict_radar"] = dict(
+                    result=result, auto=auto_pick,
+                    note=f"未勾选文献，已自动取当前结果 Top {len(targets)}。" if auto_pick
+                    else f"以勾选的 {len(targets)} 篇为分析样本。")
+                st.rerun()
 
     payload = st.session_state.get("conflict_radar")
     if not payload:
@@ -703,7 +884,9 @@ def render_factcheck_block(rows: List[Any], selected_ids: Optional[set], key_pre
                              placeholder="例：该方法的精度在多项研究中一致[1, 2]，但样本量普遍偏小[3]。")
         clicked = st.button("🩺 开始体检", key=f"btn_factcheck_{key_prefix}", width="stretch")
         if clicked:
-            if not str(draft or "").strip():
+            if not llm_gate("草稿引文体检"):
+                pass  # llm_gate 已渲染解锁提示
+            elif not str(draft or "").strip():
                 st.warning("请先粘贴含引用标注的草稿正文。")
             else:
                 diag_fc: Dict[str, Any] = {"warnings": []}
@@ -949,11 +1132,24 @@ def get_config_manager() -> ConfigManager:
 
 
 def open_local_storage() -> Optional[Any]:
-    """初始化本地库单例（M1）。
+    """初始化本地库单例（M1）；云端模式改用会话私有临时库（v2.0 零串号）。
 
     retrievers / ranker 通过 `peek_storage()` 复用这个单例：只有这里建库，
     单测与冷启动都不会落盘。数据库不可用时只降级，不影响检索。
+    云端：每个浏览器会话绑定独立临时 SQLite（session_id 命名），实例也挂在
+    session_state 上随会话销毁；进程级单例（默认 data/litfinder.db）绝不打开。
     """
+    if CLOUD_MODE:
+        try:
+            store = st.session_state.get("session_storage")
+            if store is None or getattr(store, "_closed", True):
+                path = get_session_db_path(str(st.session_state["session_id"]))
+                store = get_storage(str(path))
+                st.session_state["session_storage"] = store
+            return store
+        except StorageError as exc:
+            st.session_state["storage_error"] = str(exc)
+            return None
     try:
         return get_storage()
     except StorageError as exc:
@@ -1040,8 +1236,19 @@ def drain_ai_pending(manager: ConfigManager, cfg_now: Dict[str, object]) -> None
 
 
 init_state()
+# ---- v2.0 云端模式：会话身份 + 过期会话库清理 + 运行时鉴权 ---- #
+CLOUD_MODE: bool = is_cloud_mode()
+if CLOUD_MODE:
+    if not st.session_state.get("session_id"):
+        st.session_state["session_id"] = uuid.uuid4().hex
+    try:
+        cleanup_stale_session_dbs()
+    except Exception:  # noqa: BLE001 - 清理失败不影响会话
+        pass
+auth: RuntimeAuth = resolve_runtime_auth(st.session_state)
 ec_manager = get_config_manager()
 cfg = read_config(ec_manager.config)
+cfg = apply_auth_to_config(cfg, auth)  # Key 仅在本会话内存中显式透传
 drain_ai_pending(ec_manager, cfg)
 ec: EngineConfig = ec_manager.config
 storage = open_local_storage()
@@ -1061,6 +1268,43 @@ columns: List[str] = [line.strip() for line in str(st.session_state["cols_area"]
 with st.sidebar:
     st.title("📚 lit-finder")
     st.caption("以文找文 · 方法/数据精准抽表")
+
+    # ---- v2.0：云端模式身份徽章与鉴权折叠区 ---- #
+    if CLOUD_MODE:
+        _ROLE_BADGE = {"owner": "🔑 站长模式", "guest_byok": "👤 访客自备 Key",
+                       "guest_free": "🆓 免费直查模式"}
+        st.markdown(f"**身份：{_ROLE_BADGE.get(auth.role, auth.role)}**")
+        if auth.role == "guest_free":
+            st.caption("0-LLM 功能可用：精准查单篇 / 引文滚雪球 / 本地库检索。")
+        if auth.notes:
+            for _note in auth.notes[:3]:
+                st.caption("ℹ️ " + _note)
+        with st.expander("🔑 站长口令解锁"):
+            _code_in = st.text_input("口令", type="password", key="owner_code_in")
+            if st.button("解锁", key="btn_owner_unlock", width="stretch"):
+                if verify_owner_passcode(st.session_state, _code_in):
+                    st.success("已解锁：本次会话启用服务端 Key。")
+                    st.rerun()
+                elif st.session_state.get("owner_locked_out"):
+                    st.error("口令错误次数过多，已锁定 30 秒，请稍后再试。")
+                else:
+                    _left = 5 - int(st.session_state.get("owner_fail_count") or 0)
+                    st.error(f"口令不正确（剩余 {_left} 次尝试机会）")
+        with st.expander("🧩 访客自备 API Key（BYOK）"):
+            st.caption("填入你自己的 OpenAI 兼容 Key；API Base 必须是**公网 https** 地址"
+                       "（内网 / 回环地址会被拦截）。Key 仅保存在本会话，绝不落盘。")
+            _gk_in = st.text_input("LLM API Key", type="password", key="guest_api_key")
+            _gb_in = st.text_input("LLM API Base（https）", key="guest_api_base",
+                                   placeholder="https://api.deepseek.com/v1")
+            _gek_in = st.text_input("Embedding API Key（可选，默认同上）", type="password",
+                                    key="guest_embedding_api_key")
+            _geb_in = st.text_input("Embedding API Base（可选）", key="guest_embedding_api_base")
+            _probe = str(_gb_in or "").strip()
+            if _probe:
+                _ok, _why = validate_public_api_base(_probe)
+                st.caption(("✅ api_base 校验通过" if _ok else f"❌ {_why}（将降级为免费直查模式）"))
+        st.markdown("---")
+
     st.markdown("---")
 
     st.selectbox(
@@ -1119,7 +1363,9 @@ with st.sidebar:
     ai_col1, ai_col2 = st.columns(2)
     with ai_col1:
         if st.button("应用", type="primary", key="btn_ai_apply", width="stretch"):
-            if not str(st.session_state.get("ai_instr") or "").strip():
+            if not llm_gate("AI 调参"):
+                pass  # llm_gate 已渲染解锁提示
+            elif not str(st.session_state.get("ai_instr") or "").strip():
                 st.warning("请先写一句调参指令")
             else:
                 st.session_state["ai_pending"] = {
@@ -1161,6 +1407,8 @@ with st.sidebar:
     st.subheader("运行状态")
     if cfg["llm_key"]:
         st.success(f"LLM：{cfg['llm_model']}（{cfg['structured']}）")
+    elif CLOUD_MODE and auth.role == "guest_free":
+        st.info("🆓 免费直查模式：0-LLM 功能可用。站长口令解锁或访客自备 Key 后启用 AI 功能。")
     else:
         st.warning("未配置 LLM_API_KEY：当前为离线评估器（非 LLM 判定）。填 .env 后自动切换。")
 
@@ -1175,6 +1423,8 @@ with st.sidebar:
 
     st.markdown("---")
     with st.expander("📚 本地文献库（SQLite）", expanded=False):
+        if CLOUD_MODE:
+            st.caption("🔒 当前为独立临时会话库，仅自己可见，刷新或超时后自动销毁。")
         if storage is None:
             st.warning(
                 "本地库不可用（"
@@ -1234,6 +1484,26 @@ with st.sidebar:
 
 
 # --------------------------------------------------------------------------- #
+# 手机端响应式样式（v2.0）：窄屏收窄边距、防按钮折行撑爆、消除横向滚动
+# --------------------------------------------------------------------------- #
+st.markdown(
+    """<style>
+@media (max-width: 768px) {
+  .block-container { padding: 1rem 0.7rem 2rem; max-width: 100%; }
+  [data-testid="stHorizontalBlock"] { flex-wrap: wrap; gap: 0.3rem; }
+  [data-testid="stButton"] button,
+  [data-testid="stDownloadButton"] button,
+  [data-testid="baseButton-secondary"],
+  [data-testid="baseButton-primary"] { white-space: normal; word-break: break-word; }
+  [data-testid="stDataFrame"] { overflow-x: hidden; }
+  [data-testid="stMarkdownContainer"] pre { white-space: pre-wrap; word-break: break-all; }
+  [data-testid="stSidebar"] { min-width: 0; }
+}
+</style>""",
+    unsafe_allow_html=True,
+)
+
+# --------------------------------------------------------------------------- #
 # Step 1：种子与需求（双入口：上传文件 / 输入 DOI·标题）
 # --------------------------------------------------------------------------- #
 st.header("Step 1 · 种子与需求")
@@ -1255,12 +1525,17 @@ with tab_file:
             st.session_state["parsed_src"] = None
         st.caption("不传文件也行：切到右侧标签页直接填 DOI / 标题。")
     else:
-        try:
-            parsed_doc = cached_parse(upload.name, upload.getvalue())
-        except Exception as exc:  # noqa: BLE001 - 解析失败不能拖垮页面
-            st.session_state["parsed"] = None
-            st.error(f"解析失败：{type(exc).__name__}: {exc}")
+        _up_bytes = upload.getvalue()
+        if CLOUD_MODE and str(upload.name or "").lower().endswith(".pdf"):
+            _ok_sz, _why_sz = check_pdf_quota(len(_up_bytes) / (1024 * 1024), (), cloud=True)
+            if not _ok_sz:
+                st.session_state["parsed"] = None
+                st.error(f"云端模式{_why_sz}。建议：改用 OA 全文（自动下载），或上传更小的 PDF。")
+            else:
+                parsed_doc = _parse_uploaded(upload.name, _up_bytes)
+                st.session_state["parsed"] = parsed_doc
         else:
+            parsed_doc = _parse_uploaded(upload.name, _up_bytes)
             st.session_state["parsed"] = parsed_doc
             st.session_state["parsed_src"] = "upload"
             if parsed_doc.error:
@@ -1308,9 +1583,10 @@ with tab_topic:
     ec.target_per_section = int(target_in)
     if st.button("🎯 生成写作大纲", type="primary", key="btn_outline_plan"):
         topic_text = str(topic_in).strip()
-        if not topic_text:
+        _allowed = llm_gate("生成写作大纲")
+        if _allowed and not topic_text:
             st.error("请先填写主题或拟定题目")
-        else:
+        elif _allowed:
             with st.spinner("生成写作大纲（LLM 优先，失败自动回落实体模板）…"):
                 try:
                     outline = asyncio.run(
@@ -1438,75 +1714,79 @@ if st.session_state["stage"] >= 2 and st.session_state.get("plan") is not None:
     # 实测 DeepSeek 会自作主张给 2018~2025 + 英文，直接生效会静默砍掉大量文献。
     llm_ymin, llm_ymax = int(hc.get("year_min") or 0), int(hc.get("year_max") or 0)
     llm_lang = str(hc.get("language") or "")
-    c1, c2, c3, c4, c5 = st.columns(5)
-    with c1:
-        seed_widget("f_ymin", int(ec.year_min or 0))
-        f_ymin = st.number_input("年份下限(0=不限)", min_value=0, max_value=2030, step=1, key="f_ymin")
-    with c2:
-        seed_widget("f_ymax", int(ec.year_max or 0))
-        f_ymax = st.number_input("年份上限(0=不限)", min_value=0, max_value=2030, step=1, key="f_ymax")
-    with c3:
-        seed_widget("f_abs", bool(ec.require_abstract))
-        f_abs = st.checkbox("必须有摘要", key="f_abs")
-    with c4:
-        seed_widget("f_lang", str(ec.language or ""))
-        f_lang = st.text_input("语言(如 en，留空=不限)", key="f_lang")
-    with c5:
-        f_minc = st.number_input("最少被引", value=0, key="f_minc")
 
-    # 硬条件控件 -> EngineConfig 回写（与侧边栏 AI 调参共用同一份配置）
-    ec.year_min = int(f_ymin) or None
-    ec.year_max = int(f_ymax) or None
-    ec.require_abstract = bool(f_abs)
-    ec.language = normalize_language(f_lang) if str(f_lang).strip() else None
+    # v2.0：进阶口径与硬过滤整体收进折叠面板，降低 Step 2 视觉负担（读写逻辑不变）
+    plan_dirs = list(_plan_get(plan, "reference_directions", []) or [])
+    with st.expander("⚙️ 进阶口径与硬过滤（可选，默认不限）", expanded=bool(plan_dirs)):
+        c1, c2, c3, c4, c5 = st.columns(5)
+        with c1:
+            seed_widget("f_ymin", int(ec.year_min or 0))
+            f_ymin = st.number_input("年份下限(0=不限)", min_value=0, max_value=2030, step=1, key="f_ymin")
+        with c2:
+            seed_widget("f_ymax", int(ec.year_max or 0))
+            f_ymax = st.number_input("年份上限(0=不限)", min_value=0, max_value=2030, step=1, key="f_ymax")
+        with c3:
+            seed_widget("f_abs", bool(ec.require_abstract))
+            f_abs = st.checkbox("必须有摘要", key="f_abs")
+        with c4:
+            seed_widget("f_lang", str(ec.language or ""))
+            f_lang = st.text_input("语言(如 en，留空=不限)", key="f_lang")
+        with c5:
+            f_minc = st.number_input("最少被引", value=0, key="f_minc")
+
+        # 硬条件控件 -> EngineConfig 回写（与侧边栏 AI 调参共用同一份配置）
+        ec.year_min = int(f_ymin) or None
+        ec.year_max = int(f_ymax) or None
+        ec.require_abstract = bool(f_abs)
+        ec.language = normalize_language(f_lang) if str(f_lang).strip() else None
+
+        lang_norm = normalize_language(f_lang)
+        if f_lang.strip():
+            if lang_norm:
+                st.caption(f"语言已归一化为 ISO-639-1：`{lang_norm}`（OpenAlex 只认两字母代码，写 English 会 0 召回）")
+            else:
+                st.caption("⚠️ 无法识别的语言写法，本次将忽略语言过滤；可填 en / zh。")
+
+        # 统一走 _plan_get：即使命中旧版 SearchPlan（无这些字段），也只是取到默认值，
+        # 不会把整页打成红屏。NEW-AXES
+        with st.expander(
+            f"定向对齐 · 保留轴 / 剥离轴 / 虚拟锚点{'（已启用）' if plan_dirs else '（未指定参考方向时为空）'}",
+            expanded=bool(plan_dirs),
+        ):
+            plan_anchor = st.text_area(
+                "保留轴（要对齐）",
+                value=_plan_get(plan, "anchor_focus", ""),
+                key="plan_anchor",
+                height=70,
+                help="严格属于参考方向的核心特征，检索与打分只对齐这里。",
+            )
+            plan_ignore = st.text_area(
+                "剥离轴（不绑定）",
+                value=_plan_get(plan, "ignore_context", ""),
+                key="plan_ignore",
+                height=70,
+                help="样本文献中不需要对齐的背景领域 / 病种 / 研究对象。",
+            )
+            plan_hyde = st.text_area(
+                "虚拟锚点摘要（HyDE，可微调）",
+                value=_plan_get(plan, "hyde_anchor_text", ""),
+                key="plan_hyde",
+                height=150,
+                help="非空时粗排查询向量改用它，跨领域但同方向的文献也能拿高粗排分。",
+            )
 
     if llm_ymin or llm_ymax or llm_lang:
         st.caption(
             "ℹ️ LLM 建议（**未生效**）：年份 "
             f"{llm_ymin or '不限'}–{llm_ymax or '不限'}，语言 {llm_lang or '不限'}。"
-            "这类条件会显著减少召回，需要限制时请手动填入上面的控件。"
+            "这类条件会显著减少召回，需要限制时请手动在「⚙️ 进阶口径与硬过滤」中填入。"
         )
 
-    lang_norm = normalize_language(f_lang)
-    if f_lang.strip():
-        if lang_norm:
-            st.caption(f"语言已归一化为 ISO-639-1：`{lang_norm}`（OpenAlex 只认两字母代码，写 English 会 0 召回）")
-        else:
-            st.caption("⚠️ 无法识别的语言写法，本次将忽略语言过滤；可填 en / zh。")
-
-    # 统一走 _plan_get：即使命中旧版 SearchPlan（无这些字段），也只是取到默认值，
-    # 不会把整页打成红屏。NEW-AXES
     plan_dirs = list(_plan_get(plan, "reference_directions", []) or [])
     if plan_dirs:
         st.caption("参考方向：" + "、".join(plan_dirs) + f"（抽取表会自动附加「{DIRECTION_COLUMN}」列）")
     if plan.boolean_queries:
         st.caption("建议布尔式（仅供参考）：" + " ｜ ".join(plan.boolean_queries[:3]))
-
-    with st.expander(
-        f"定向对齐 · 保留轴 / 剥离轴 / 虚拟锚点{'（已启用）' if plan_dirs else '（未指定参考方向时为空）'}",
-        expanded=bool(plan_dirs),
-    ):
-        plan_anchor = st.text_area(
-            "保留轴（要对齐）",
-            value=_plan_get(plan, "anchor_focus", ""),
-            key="plan_anchor",
-            height=70,
-            help="严格属于参考方向的核心特征，检索与打分只对齐这里。",
-        )
-        plan_ignore = st.text_area(
-            "剥离轴（不绑定）",
-            value=_plan_get(plan, "ignore_context", ""),
-            key="plan_ignore",
-            height=70,
-            help="样本文献中不需要对齐的背景领域 / 病种 / 研究对象。",
-        )
-        plan_hyde = st.text_area(
-            "虚拟锚点摘要（HyDE，可微调）",
-            value=_plan_get(plan, "hyde_anchor_text", ""),
-            key="plan_hyde",
-            height=150,
-            help="非空时粗排查询向量改用它，跨领域但同方向的文献也能拿高粗排分。",
-        )
 
     st.caption(f"抽取列（左侧可改）：{'、'.join(columns) if columns else '未设置'}")
 
@@ -1645,6 +1925,13 @@ if (
                 key="sort_by",
             )
         shown = [r for r in rows if r.relevance_score >= min_score]
+        # 视图切换：桌面表格 / 手机卡片（v2.0）
+        view_mode = st.radio(
+            "结果视图",
+            ["🖥️ 桌面表格", "📱 手机卡片"],
+            horizontal=True,
+            key="view_mode_seed",
+        )
         # 历史 👎 温和降权（-0.3 分，不改变量级，只把「你以为不相关」的往下压一格）
         history: Dict[str, int] = {}
         if storage is not None:
@@ -1678,53 +1965,58 @@ if (
             )
             render_diagnosis(diag, expand=True)
         else:
-            df = rows_to_dataframe(shown, display_columns)
+            if view_mode.endswith("手机卡片"):
+                # 📱 卡片视图：返回与表格同构的 edited（internal_id + 导出/👍/👎），
+                # 下游 👍/👎 反馈与导出联动复用桌面表格的共享逻辑。
+                edited = render_paper_cards(shown, display_columns, "card_seed", selectable=True)
+            else:
+                df = rows_to_dataframe(shown, display_columns)
 
-            feedback: Dict[str, str] = st.session_state["feedback"]
-            # 勾选列显式构造为 bool：空列表会让 pandas 推成 float64，
-            # CheckboxColumn 遇到 float 会直接抛异常。
-            df.insert(0, "👎", pd.Series([feedback.get(r.internal_id) == "down" for r in shown], dtype="bool"))
-            df.insert(0, "👍", pd.Series([feedback.get(r.internal_id) == "up" for r in shown], dtype="bool"))
-            df.insert(0, "导出", pd.Series([True] * len(shown), dtype="bool"))
-            # 历史记忆列：只读展示，不参与勾选（👍 收藏过就标出来）
-            df.insert(
-                1,
-                "记忆",
-                pd.Series(
-                    [
-                        "⭐ 历史收藏" if history.get(make_paper_key(r)) == 1 else ""
-                        for r in shown
-                    ],
-                    dtype="object",
-                ),
-            )
-            for box in ("导出", "👍", "👎"):
-                df[box] = df[box].astype(bool)
+                feedback: Dict[str, str] = st.session_state["feedback"]
+                # 勾选列显式构造为 bool：空列表会让 pandas 推成 float64，
+                # CheckboxColumn 遇到 float 会直接抛异常。
+                df.insert(0, "👎", pd.Series([feedback.get(r.internal_id) == "down" for r in shown], dtype="bool"))
+                df.insert(0, "👍", pd.Series([feedback.get(r.internal_id) == "up" for r in shown], dtype="bool"))
+                df.insert(0, "导出", pd.Series([True] * len(shown), dtype="bool"))
+                # 历史记忆列：只读展示，不参与勾选（👍 收藏过就标出来）
+                df.insert(
+                    1,
+                    "记忆",
+                    pd.Series(
+                        [
+                            "⭐ 历史收藏" if history.get(make_paper_key(r)) == 1 else ""
+                            for r in shown
+                        ],
+                        dtype="object",
+                    ),
+                )
+                for box in ("导出", "👍", "👎"):
+                    df[box] = df[box].astype(bool)
 
-            disabled_cols = [c for c in df.columns if c not in {"👍", "👎", "导出"}]
-            column_config = {
-                "internal_id": st.column_config.TextColumn("ID", disabled=True, width="small"),
-                "👍": st.column_config.CheckboxColumn("👍 相关"),
-                "👎": st.column_config.CheckboxColumn("👎 不相关"),
-                "导出": st.column_config.CheckboxColumn("导出"),
-                "落地页": st.column_config.LinkColumn("落地页", disabled=True, display_text="DOI ↗"),
-                "PDF": st.column_config.LinkColumn("PDF", disabled=True, display_text="PDF ↗"),
-                "相关度": st.column_config.NumberColumn("相关度", disabled=True, format="%.1f"),
-                "粗排分": st.column_config.NumberColumn("粗排分", disabled=True, format="%.3f"),
-                "重排分": st.column_config.NumberColumn("重排分", disabled=True, format="%.3f"),
-                DIRECTION_COLUMN: st.column_config.TextColumn(DIRECTION_COLUMN, disabled=True, width="large"),
-            }
-            for col in disabled_cols:
-                column_config.setdefault(col, st.column_config.TextColumn(col, disabled=True))
+                disabled_cols = [c for c in df.columns if c not in {"👍", "👎", "导出"}]
+                column_config = {
+                    "internal_id": st.column_config.TextColumn("ID", disabled=True, width="small"),
+                    "👍": st.column_config.CheckboxColumn("👍 相关"),
+                    "👎": st.column_config.CheckboxColumn("👎 不相关"),
+                    "导出": st.column_config.CheckboxColumn("导出"),
+                    "落地页": st.column_config.LinkColumn("落地页", disabled=True, display_text="DOI ↗"),
+                    "PDF": st.column_config.LinkColumn("PDF", disabled=True, display_text="PDF ↗"),
+                    "相关度": st.column_config.NumberColumn("相关度", disabled=True, format="%.1f"),
+                    "粗排分": st.column_config.NumberColumn("粗排分", disabled=True, format="%.3f"),
+                    "重排分": st.column_config.NumberColumn("重排分", disabled=True, format="%.3f"),
+                    DIRECTION_COLUMN: st.column_config.TextColumn(DIRECTION_COLUMN, disabled=True, width="large"),
+                }
+                for col in disabled_cols:
+                    column_config.setdefault(col, st.column_config.TextColumn(col, disabled=True))
 
-            edited = st.data_editor(
-                df,
-                column_config=column_config,
-                width="stretch",
-                hide_index=True,
-                height=620,
-                key="result_editor",
-            )
+                edited = st.data_editor(
+                    df,
+                    column_config=column_config,
+                    width="stretch",
+                    hide_index=True,
+                    height=620,
+                    key="result_editor",
+                )
 
             if len(edited):
                 up_col, down_col = edited["👍"].tolist(), edited["👎"].tolist()
@@ -1853,7 +2145,9 @@ if (
                 help="对表格里勾选的文献做跨篇总结，并按 DOI / 登录号抓取原文 PDF 与关联数据直链。",
             )
             if summary_clicked:
-                if not selected_ids:
+                if not llm_gate("跨篇总结与数据直链"):
+                    pass  # llm_gate 已渲染解锁提示
+                elif not selected_ids:
                     st.warning("请先在表格最左侧「导出」列勾选要总结的文献（当前 0 篇）。")
                 else:
                     picked_rows = [r for r in rows if r.internal_id in selected_ids]
@@ -2140,6 +2434,14 @@ if (
             "或硬条件过严（年份/必须有摘要）。展开下方诊断可看每一步损耗。"
         )
 
+    # 视图切换：桌面紧凑列表 / 手机卡片（v2.0，双模式均支持）
+    outline_view = st.radio(
+        "结果视图",
+        ["🖥️ 桌面表格", "📱 手机卡片"],
+        horizontal=True,
+        key="view_mode_outline",
+    ) if outline_rows else "🖥️ 桌面表格"
+
     for order, section in enumerate(outline_plan.sections, 1):
         mine = [r for r in outline_rows if str(getattr(r, "section_id", "")) == section.section_id]
         with st.expander(f"{order}. {section.title}（{len(mine)} 篇）", expanded=bool(mine)):
@@ -2147,6 +2449,10 @@ if (
                 st.caption(f"写作要点：{section.writing_points}")
             if not mine:
                 st.caption("本节暂未配到文献，可调高每节目标数或换一组英文检索词后重跑。")
+                continue
+            if outline_view.endswith("手机卡片"):
+                render_paper_cards(mine, list(columns), f"card_out_{section.section_id}",
+                                   selectable=False)
                 continue
             for row in mine:
                 year = getattr(row, "year", None) or "年份未标注"
@@ -2213,15 +2519,15 @@ if (
                 key="dl_outline_txt",
             )
 
-        # ---- M2：零成本引文滚雪球（主题模式无勾选，自动取 Top 5 作种子）---- #
-        render_snowball_block(outline_rows, None, "outline")
+        # ---- M2：零成本引文滚雪球（卡片模式联动勾选；未勾选自动取 Top 5）---- #
+        render_snowball_block(outline_rows, _outline_selected_ids(), "outline")
 
-        # ---- M3：全文深度抽表 + 句级溯源（主题模式自动取 Top 5）----------- #
-        render_deep_extract_block(outline_rows, None, "outline")
+        # ---- M3：全文深度抽表 + 句级溯源（卡片模式联动勾选）----------- #
+        render_deep_extract_block(outline_rows, _outline_selected_ids(), "outline")
 
-        # ---- M4：共识/冲突雷达 + 草稿引文体检（主题模式按分节顺序编号）---- #
-        render_conflict_radar_block(outline_rows, None, "outline")
-        render_factcheck_block(outline_rows, None, "outline")
+        # ---- M4：共识/冲突雷达 + 草稿引文体检（卡片模式联动勾选）---- #
+        render_conflict_radar_block(outline_rows, _outline_selected_ids(), "outline")
+        render_factcheck_block(outline_rows, _outline_selected_ids(), "outline")
 
     if outline_diag:
         with st.expander("分区召回与精排诊断"):

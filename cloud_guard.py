@@ -1,11 +1,10 @@
-"""v2.0 Phase A：云端双模式鉴权、SSRF 防护、资源配额（纯逻辑，无 UI）。
+"""v2.0：云端双模式鉴权、SSRF 防护、资源配额（纯逻辑，无 UI）。
 
-红线：① 访客 BYOK Key 只在会话数据结构与 RuntimeAuth 中流转，绝不写 os.environ /
-engine_config.json / SQLite / 全局单例；② 云端未过 OWNER_PASSCODE 校验绝不读取部署方
-Key，口令比对用 hmac.compare_digest，连错 5 次锁 30 秒；③ 访客 api_base 仅放行
-公网 https；④ PDF 配额：云端单文件 10MB、会话 5 份且 <=25MB，本地单文件 20MB、<=80MB。
+红线：① 访客 BYOK Key 只在 RuntimeAuth 中流转，绝不写 os.environ / engine_config.json /
+SQLite / 全局单例；② 云端未过 OWNER_PASSCODE 绝不读部署方 Key（hmac.compare_digest，
+连错 5 次锁 30 秒）；③ 访客 api_base 仅放行公网 https；④ PDF 配额：云端单文件 10MB、
+会话 5 份且 <=25MB，本地单文件 20MB、<=80MB。
 """
-
 from __future__ import annotations
 
 import hmac
@@ -18,12 +17,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
-# ---- PDF 内存配额常量 ---- #
-PDF_MAX_MB_CLOUD = 10
-PDF_MAX_MB_LOCAL = 20
+PDF_MAX_MB_CLOUD, PDF_MAX_MB_LOCAL = 10, 20
 PDF_SESSION_MAX_FILES_CLOUD = 5
-PDF_SESSION_MAX_TOTAL_MB_CLOUD = 25.0
-PDF_SESSION_MAX_TOTAL_MB_LOCAL = 80.0
+PDF_SESSION_MAX_TOTAL_MB_CLOUD, PDF_SESSION_MAX_TOTAL_MB_LOCAL = 25.0, 80.0
 
 
 def pdf_session_quota(cloud: Optional[bool] = None) -> Dict[str, float]:
@@ -33,55 +29,67 @@ def pdf_session_quota(cloud: Optional[bool] = None) -> Dict[str, float]:
     if cloud:
         return {"max_file_mb": float(PDF_MAX_MB_CLOUD), "max_files": float(PDF_SESSION_MAX_FILES_CLOUD),
                 "max_total_mb": PDF_SESSION_MAX_TOTAL_MB_CLOUD}
-    return {"max_file_mb": float(PDF_MAX_MB_LOCAL), "max_files": 1e9,
-            "max_total_mb": PDF_SESSION_MAX_TOTAL_MB_LOCAL}
+    return {"max_file_mb": float(PDF_MAX_MB_LOCAL), "max_files": 1e9, "max_total_mb": PDF_SESSION_MAX_TOTAL_MB_LOCAL}
 
 
 def check_pdf_quota(new_size_mb: float, existing_sizes_mb: Sequence[float] = (),
                     cloud: Optional[bool] = None) -> Tuple[bool, str]:
     """校验「再挂载一份 PDF」是否越配额；返回 (ok, 人话原因)。"""
-    quota = pdf_session_quota(cloud)
+    q = pdf_session_quota(cloud)
     size = float(new_size_mb or 0)
     if size <= 0:
         return False, "PDF 大小非法（0 或未知）"
-    if size > quota["max_file_mb"]:
-        return False, f"单份 PDF 超过 {quota['max_file_mb']:.0f}MB 上限（当前 {size:.1f}MB）"
+    if size > q["max_file_mb"]:
+        return False, f"单份 PDF 超过 {q['max_file_mb']:.0f}MB 上限（当前 {size:.1f}MB）"
     existing = [float(v or 0) for v in (existing_sizes_mb or ())]
-    if size + sum(existing) > quota["max_total_mb"]:
-        return False, (f"会话累计 PDF 达 {size + sum(existing):.1f}MB，"
-                       f"超过 {quota['max_total_mb']:.0f}MB 配额")
-    if 1 + len(existing) > quota["max_files"]:
-        return False, f"会话最多挂载 {quota['max_files']:.0f} 份 PDF（已 {len(existing)} 份）"
+    total = size + sum(existing)
+    if total > q["max_total_mb"]:
+        return False, f"会话累计 PDF 达 {total:.1f}MB，超过 {q['max_total_mb']:.0f}MB 配额"
+    if 1 + len(existing) > q["max_files"]:
+        return False, f"会话最多挂载 {q['max_files']:.0f} 份 PDF（已 {len(existing)} 份）"
     return True, ""
+
+
+def evict_pdf_uploads(existing: Sequence[Tuple[str, bytes]], new: Tuple[str, bytes],
+                      cloud: Optional[bool] = None) -> Tuple[List[Tuple[str, bytes]], List[str], str]:
+    """PDF 会话配额决策（纯函数）：返回 (保留列表, 淘汰 key 列表, 人话提示)。
+
+    单文件超限直接拒绝（new 不入列）；总量/份数越限按 FIFO 淘汰最旧直到放下新文件；
+    同 key 重复挂载视为替换；本地模式总量越限仅提示不淘汰。
+    """
+    q = pdf_session_quota(cloud)
+    kept = [it for it in (existing or ()) if isinstance(it, tuple) and len(it) == 2]
+    new_key, new_bytes = new
+    kept = [(k, b) for k, b in kept if k != new_key]  # 同 key 重复挂载 = 替换
+    new_mb = len(new_bytes or b"") / (1024 * 1024)
+    if new_mb > q["max_file_mb"]:
+        return kept, [], f"❌ 单份 PDF 超过 {q['max_file_mb']:.0f}MB 上限（当前 {new_mb:.1f}MB），未挂载"
+    ok, _ = check_pdf_quota(new_mb, [len(b) / (1024 * 1024) for _, b in kept], cloud)
+    if not ok and q["max_files"] >= 1e9:  # 本地总量越配额：仅提示不淘汰
+        kept.append((new_key, new_bytes))
+        return kept, [], f"⚠️ 本地会话累计 PDF 已超过 {q['max_total_mb']:.0f}MB 建议配额（仍已挂载）"
+    dropped: List[str] = []
+    while kept and not check_pdf_quota(new_mb, [len(b) / (1024 * 1024) for _, b in kept], cloud)[0]:
+        dropped.append(kept.pop(0)[0])
+    kept.append((new_key, new_bytes))
+    notice = (f"为控制内存占用，已按 FIFO 自动淘汰最早上传的 {len(dropped)} 份 PDF："
+              + "、".join(dropped[:3]) + ("…" if len(dropped) > 3 else "")) if dropped \
+        else f"已挂载（{new_mb:.1f}MB）"
+    return kept, dropped, notice
 
 
 # ---- 密钥读取与模式判定 ---- #
 def get_secret(key: str, default: str = "") -> str:
     """优先 os.environ，为空时安全尝试 st.secrets（无 secrets.toml / 无 streamlit 不崩溃）。"""
     value = os.environ.get(key)
-    if value and str(value).strip():
-        return str(value)
+    if value and str(value).strip(): return str(value)
     try:
         import streamlit as st  # 延迟导入：CLI / 单测环境不强依赖 Streamlit
-
         raw = st.secrets.get(key, None)
-        if raw is not None and str(raw).strip():
-            return str(raw)
+        if raw is not None and str(raw).strip(): return str(raw)
     except Exception:  # noqa: BLE001 —— 一律静默回退
         pass
     return default
-
-
-def is_cloud_mode() -> bool:
-    """云端模式判定：环境变量显式开启 / 配置了 OWNER_PASSCODE / 运行在 /mount/src。"""
-    if str(os.environ.get("LITFINDER_CLOUD_MODE", "")).strip() == "1":
-        return True
-    if get_secret("OWNER_PASSCODE"):
-        return True
-    try:
-        return Path.cwd().resolve().is_relative_to(Path("/mount/src"))
-    except (OSError, ValueError):
-        return False
 
 
 # ---- SSRF 防护：访客自定义 api_base 只放行公网 https ---- #
@@ -96,19 +104,25 @@ def _default_resolver(host: str) -> List[str]:
         return []
 
 
+def is_cloud_mode() -> bool:
+    """云端模式判定：环境变量显式开启 / 配置了 OWNER_PASSCODE / 运行在 /mount/src。"""
+    if str(os.environ.get("LITFINDER_CLOUD_MODE", "")).strip() == "1": return True
+    if get_secret("OWNER_PASSCODE"): return True
+    try:
+        return Path.cwd().resolve().is_relative_to(Path("/mount/src"))
+    except (OSError, ValueError):
+        return False
+
+
 def validate_public_api_base(url: str, resolver: Any = None) -> Tuple[bool, str]:
     """校验访客 api_base：必须 https 且解析结果不含回环 / 内网 / 链路本地 / 保留地址。"""
     text = str(url or "").strip()
-    if not text:
-        return False, "api_base 为空"
+    if not text: return False, "api_base 为空"
     parsed = urlparse(text)
-    if parsed.scheme != "https":
-        return False, "仅允许 https:// 地址"
-    if parsed.username or parsed.password:
-        return False, "不允许携带用户名/密码"
+    if parsed.scheme != "https": return False, "仅允许 https:// 地址"
+    if parsed.username or parsed.password: return False, "不允许携带用户名/密码"
     host = str(parsed.hostname or "").strip().lower()
-    if not host:
-        return False, "缺少主机名"
+    if not host: return False, "缺少主机名"
     try:  # IPv4 / IPv6 字面量
         addr = ipaddress.ip_address(host)
     except ValueError:
@@ -129,8 +143,7 @@ def validate_public_api_base(url: str, resolver: Any = None) -> Tuple[bool, str]
 
 
 # ---- 双模式鉴权 ---- #
-_OWNER_MAX_FAILS = 5
-_OWNER_COOLDOWN_SECONDS = 30.0
+_OWNER_MAX_FAILS, _OWNER_COOLDOWN_SECONDS = 5, 30.0
 
 
 @dataclass
@@ -148,15 +161,11 @@ class RuntimeAuth:
 def verify_owner_passcode(session_state: Dict[str, Any], input_code: Any) -> bool:
     """站长口令校验：hmac.compare_digest 比对；连错 5 次锁 30 秒（冷却期内正确口令也拒绝）。"""
     expected = get_secret("OWNER_PASSCODE")
-    if not expected:
-        return False
+    if not expected: return False
     now = time.time()
-    if now < float(session_state.get("owner_cooldown_until") or 0):
-        return False
+    if now < float(session_state.get("owner_cooldown_until") or 0): return False
     if hmac.compare_digest(str(input_code or ""), str(expected)):
-        session_state["owner_fail_count"] = 0
-        session_state["owner_cooldown_until"] = 0
-        session_state["owner_unlocked"] = True
+        session_state.update({"owner_fail_count": 0, "owner_cooldown_until": 0, "owner_unlocked": True})
         return True
     fails = int(session_state.get("owner_fail_count") or 0) + 1
     session_state["owner_fail_count"] = fails

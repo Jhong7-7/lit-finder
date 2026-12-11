@@ -92,6 +92,16 @@ copy .env.example .env          # 填入 LLM_API_KEY 与 OPENALEX_EMAIL
 
 打开 http://localhost:8501 。
 
+### 部署到 Streamlit Community Cloud（v2.0 双模式）
+
+1. 仓库已含 `.streamlit/config.toml`（上传上限 15MB、XSRF 防护、无使用统计）；
+2. 在 Streamlit Cloud 的 App 设置 → Secrets 中，参照 `.streamlit/secrets.toml.example` 填入：
+   - `LITFINDER_CLOUD_MODE = "1"`（开启云端模式：会话隔离 + 身份鉴权）
+   - `OWNER_PASSCODE`（站长口令，输入正确口令解锁服务端 LLM Key）
+   - `LLM_API_KEY` / `LLM_API_BASE` / `LLM_MODEL` / `OPENALEX_EMAIL`（可选 `EMBEDDING_*`）
+3. 三种身份：**站长**（口令解锁，享受服务端 Key）／**访客 BYOK**（自备 Key，api_base 仅放行公网 https，内网/回环地址被 SSRF 拦截）／**访客免费**（0-LLM 功能全可用：精准查单篇、引文滚雪球、本地库检索）；
+4. 零串号保证：访客 Key 只存在于本人会话内存，绝不写 `os.environ` / `engine_config.json` / SQLite；每个云端会话绑定独立临时 SQLite，刷新或超时自动销毁。
+
 ## 三步流程
 
 1. **Step 1 · 给种子**：上传 PDF（自动提 DOI/标题，扫描版会被拦截）或直接输入 DOI/标题；可勾选「参考方向」。
@@ -295,3 +305,10 @@ curl -X POST http://127.0.0.1:8502/analyze/factcheck ^
 | v1.5（同版延续） | M3 | 全文解析、表格还原、句级坐标溯源 |
 | v1.6 | M4 | 共识/冲突雷达、草稿引文体检 |
 | v1.6.1 | — | 精准查单篇（0 LLM）、语义 Embedding 缓存（float32 BLOB）、M4 证据硬门禁（强共识降级 + 支持/超范围两段式）、检索质量基准 |
+| v2.0 | Phase A+B | 云端双模式鉴权（`cloud_guard.py`：站长口令 / 访客 BYOK / 免 Key，hmac 比对 + 5 次冷却）、多访客 SQLite 会话隔离与过期清理、SSRF 拦截（https + 内网段）、PDF 会话配额与 FIFO 淘汰、Embedding 响应体 5MB 硬上限、手机卡片视图（以文找文 & 主题大纲双模式）、Step 2 进阶折叠、Streamlit Cloud 部署配置 |
+
+### 手机卡片视图（v2.0）
+
+Step 3 结果区提供 `🖥️ 桌面表格` / `📱 手机卡片` 切换（以文找文与主题大纲两种模式均支持）：
+卡片含标题 + 年份/期刊/被引徽章、前 4 项抽取结论（其余折叠）、真实 DOI / OA PDF 直链、
+勾选框（联动导出与 M2/M3/M4）、👍/👎 反馈、单篇 GB/T 7714 引文复制；窄屏（≤768px）自动收窄边距、防按钮折行。

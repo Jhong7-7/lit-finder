@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -365,6 +366,86 @@ sql_only = all(not any(kw in Path(p).read_text(encoding="utf-8")
                        for kw in ("SELECT ", "INSERT INTO", "DELETE FROM"))
                for p in ("app.py", "api_server.py", "retrievers.py", "ranker.py", "cloud_guard.py"))
 check("SQL 只在 core/storage.py", sql_only, "")
+
+# --------------------------------------------------------------------------- #
+# K. Phase B：PDF FIFO 淘汰 + 部署配置静态检查 + Python 3.12 兼容
+# --------------------------------------------------------------------------- #
+print("\n[K] Phase B：PDF FIFO 淘汰与部署配置")
+
+MB = 1024 * 1024
+kept, dropped, notice = cg.evict_pdf_uploads(
+    [(f"k{i}", b"x" * int(6.0 * MB)) for i in range(4)], ("new", b"y" * int(2.0 * MB)), cloud=True)
+check("云端累计超 25MB 时 FIFO 淘汰最旧 1 份", len(dropped) == 1 and dropped == ["k0"]
+      and len(kept) == 4 and [k for k, _ in kept] == ["k1", "k2", "k3", "new"], f"dropped={dropped}")
+check("淘汰后有明确提示", "淘汰" in notice and "k0" in notice, notice[:50])
+
+kept, dropped, _ = cg.evict_pdf_uploads(
+    [(f"k{i}", b"a" * MB) for i in range(5)], ("new", b"b" * MB), cloud=True)
+check("云端 5 份达上限时再挂载淘汰 1 份", len(dropped) == 1 and dropped[0] == "k0"
+      and kept[-1][0] == "new" and len(kept) == 5, f"dropped={dropped}")
+
+kept, dropped, notice = cg.evict_pdf_uploads(
+    [("old", b"a" * MB)], ("big", b"b" * int(10.5 * MB)), cloud=True)
+check("云端单文件超 10MB 直接拒绝（不入列）", kept == [("old", b"a" * MB)]
+      and dropped == [] and "未挂载" in notice, notice[:50])
+
+base = [(f"k{i}", b"a" * MB) for i in range(3)]
+kept, dropped, _ = cg.evict_pdf_uploads(base, ("k1", b"b" * MB), cloud=True)
+check("同 key 重复挂载为替换而非追加", [k for k, _ in kept] == ["k0", "k2", "k1"]
+      and dropped == [], str([k for k, _ in kept]))
+
+kept, dropped, notice = cg.evict_pdf_uploads(
+    [("old", b"a" * int(75 * MB))], ("new", b"b" * int(10 * MB)), cloud=False)
+check("本地超 80MB 仅提示不淘汰", len(kept) == 2 and dropped == []
+      and "建议配额" in notice, notice[:50])
+
+req = Path("requirements.txt").read_text(encoding="utf-8").lower()
+check("requirements 无 Windows 专属依赖",
+      not any(k in req for k in ("pywin32", "win32", "wmi", "win10toast", "colorama")), "")
+check("requirements 不引入重型 ML 包",
+      not any(k in req for k in ("torch", "tensorflow", "sentence-transformers", "faiss", "transformers")), "")
+
+import ast as _ast
+
+_DEPRECATED = re.compile(r"^\s*(?:import|from)\s+(distutils|imp|cgi)\b")
+_dep_hits = []
+for py in list(Path(".").glob("*.py")) + list(Path("core").glob("*.py")):
+    for ln in py.read_text(encoding="utf-8").splitlines():
+        if _DEPRECATED.match(ln):
+            _dep_hits.append(f"{py.name}: {ln.strip()}")
+check("源码无 Python 3.12 已移除的标准库（distutils/imp/cgi）", not _dep_hits, "; ".join(_dep_hits[:3]))
+
+_ast_bad = []
+for py in list(Path(".").glob("*.py")) + list(Path("core").glob("*.py")):
+    try:
+        _ast.parse(py.read_text(encoding="utf-8"))
+    except SyntaxError as exc:
+        _ast_bad.append(f"{py.name}: L{exc.lineno}")
+check("全仓 .py 可通过 AST 解析（无语法错误）", not _ast_bad, "; ".join(_ast_bad[:3]))
+
+_cfg = Path(".streamlit/config.toml")
+check(".streamlit/config.toml 存在", _cfg.exists(), "")
+_cfg_text = _cfg.read_text(encoding="utf-8") if _cfg.exists() else ""
+check("config.toml：maxUploadSize=15 / headless / XSRF / 无统计",
+      all(k in _cfg_text for k in ("maxUploadSize = 15", "headless = true",
+                                   "enableXsrfProtection = true", "gatherUsageStats = false")), "")
+check(".streamlit/secrets.toml.example 只有占位符（无真实密钥形态）",
+      Path(".streamlit/secrets.toml.example").exists()
+      and "sk-" not in Path(".streamlit/secrets.toml.example").read_text(encoding="utf-8"), "")
+check(".gitignore 覆盖 secrets.toml / .env / data/ / *.db / engine_config.json / *.pdf",
+      all(k in Path(".gitignore").read_text(encoding="utf-8")
+          for k in (".streamlit/secrets.toml", ".env", "data/", "*.db",
+                    "engine_config.json", "*.pdf")), "")
+
+_app = Path("app.py").read_text(encoding="utf-8")
+check("app.py 已接线云端会话隔离与鉴权（resolve_runtime_auth / get_session_db_path / evict_pdf_uploads）",
+      all(k in _app for k in ("resolve_runtime_auth", "get_session_db_path",
+                              "evict_pdf_uploads", "cleanup_stale_session_dbs")), "")
+check("app.py 含手机卡片视图与清空 PDF 按钮",
+      "📱 手机卡片" in _app and "🧹 清空已缓存 PDF" in _app
+      and "render_paper_cards" in _app and "@media (max-width: 768px)" in _app, "")
+check("app.py 无 os.environ 写入（访客 Key 零串号）",
+      "os.environ[" not in _app and "os.environ.setdefault" not in _app, "")
 
 # 汇总 + 清理
 check("测试库建在临时目录", str(EMB_STORE_DB).startswith(str(TMP_DIR)), str(EMB_STORE_DB))

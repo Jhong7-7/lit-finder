@@ -1,0 +1,13 @@
+# Streamlit 部署配置（v2.0）
+# 云端（Streamlit Community Cloud 等）与本地通用；含安全加固项。
+
+[server]
+# 上传文件上限（MB）：云端 1GB 内存约束下收紧（app.py 内另有 PDF 会话配额 10MB/25MB 硬限）
+maxUploadSize = 15
+headless = true
+# 防 CSRF 攻击（Streamlit 内建 XSRF 令牌校验）
+enableXsrfProtection = true
+
+[browser]
+# 不上报匿名使用统计
+gatherUsageStats = false

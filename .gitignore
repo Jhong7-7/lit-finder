@@ -38,3 +38,6 @@ data/
 .vscode/
 .idea/
 *.swp
+
+# Streamlit 云端密钥（真实密钥严禁入库；example 模板除外）
+.streamlit/secrets.toml
