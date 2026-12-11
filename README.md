@@ -27,9 +27,9 @@
 | 红线 | 实现方式 |
 |---|---|
 | URL / DOI 绝不经手 LLM | 检索层按 `internal_id` 保管 `landing_url` / `oa_pdf_url`，`PaperCandidate.to_llm_payload()` 走白名单剔除链接字段；精排后由 `backfill_urls()` 按 `internal_id` 回填；跨篇总结另经 `_scrub_urls()` 把正文网址替换为 `[链接已移除]` |
-| 防幻觉抽表 | Structured Outputs（Pydantic Schema）+ Prompt 硬性规定只依据摘要，未提及字段必须原样输出 `摘要未提及` |
+| 防幻觉抽表 | **两层口径分治**：Step 3 精排只依据 `title` / `abstract`，未提及字段原样输出 `摘要未提及`（`schemas.NOT_MENTIONED`）；M3 全文抽表只依据 `[p4#2]` / `[T1]` 证据片段，未提及字段输出 `原文未提及`（`ranker.DEEP_NOT_MENTIONED`），且返回的坐标必须经 `get_evidence_by_ref` 回查 SQLite 成功才回填原文 |
 | 单路容错 | 任一路超时/报错被捕获、记 warning、降级使用其余源，不整次崩溃 |
-| 增量精排 | Rocchio（`q + 0.7*mean(pos) - 0.5*mean(neg)`）重排后，仅对「新进入 Top N 且未评估」的文献补跑精排，复用缓存 |
+| 增量精排 | Rocchio 重排（`q + 0.75*mean(pos) - 0.25*mean(neg)`，即 `EngineConfig` 默认 `rocchio_pos_weight=0.75` / `rocchio_neg_weight=0.25`，均可在侧边栏调整）后，仅对「新进入 Top N 且未评估」的文献补跑精排，复用缓存 |
 | 诊断脱敏 | `Diagnostics` 统一记录路由状态/HTTP 码/失败原因，密钥经 `mask_secrets()` 遮蔽后可一键复制 |
 | 配置不外泄 | `EngineConfig` 只有系数与开关；发给 LLM 的调参载荷仅含字段名与当前数值，不含 URL/DOI/密钥 |
 
@@ -287,5 +287,5 @@ curl -X POST http://127.0.0.1:8502/analyze/factcheck ^
 | v1.3 | — | 配置中心、AI 调参、FastAPI / MCP 双通道 |
 | v1.4 | M1 | 本地持久化、FTS5 检索、0-Token 缓存、反馈记忆 |
 | v1.5 | M2 | 零 LLM 引文滚雪球（共被引 + 前向施引） |
-| v1.5+ | M3 | 全文解析、表格还原、句级坐标溯源 |
+| v1.5（同版延续） | M3 | 全文解析、表格还原、句级坐标溯源 |
 | v1.6 | M4 | 共识/冲突雷达、草稿引文体检 |
