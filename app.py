@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -44,14 +45,26 @@ from report import (  # noqa: E402
     count_links,
     data_source_text,
 )
+from exporters import (  # noqa: E402
+    STYLE_KEYS,
+    STYLE_LABELS,
+    build_outline_markdown,
+    outline_stats,
+    reference_list,
+    to_bibtex_aligned,
+)
 from retrievers import Diagnostics, retrieve_all  # noqa: E402
 import ranker as rk  # noqa: E402  模块级引用：便于单测替换 fetch/summarize
 import retrievers as rv  # noqa: E402
 from schemas import (  # noqa: E402
     DIRECTION_COLUMN,
     DIRECTION_LABELS,
+    LIT_PREFERENCES,
+    PAPER_TYPES,
     PERSPECTIVES,
+    OutlineSection,
     PaperEvaluation,
+    TopicOutlinePlan,
     get_preset,
     normalize_language,
     with_direction_column,
@@ -61,7 +74,7 @@ st.set_page_config(page_title="lit-finder · 以文找文", page_icon="📚", la
 
 # 会话状态版本：改动 SearchPlan / ResultRow 结构时必须 +1，
 # 否则旧会话里的旧类实例会让新代码直接抛 AttributeError。
-APP_STATE_VERSION = "2026-12-11.5"
+APP_STATE_VERSION = "2026-12-11.6"
 # 版本不一致时需要丢弃的状态键（含控件键，避免旧输入串到新流程）
 _VERSIONED_KEYS = (
     "plan", "bundle", "ranking", "rows", "eval_cache", "feedback", "last_counts",
@@ -70,6 +83,9 @@ _VERSIONED_KEYS = (
     "plan_query", "plan_anchor", "plan_ignore", "plan_hyde",
     "f_ymin", "f_ymax", "f_abs", "f_lang", "f_minc",
     "summary_report", "summary_diag",
+    "mode", "outline_plan", "outline_draft", "outline_rows", "outline_bundle",
+    "outline_diag", "outline_counts", "topic_in", "paper_type_in", "split_in", "target_in",
+    "cite_style_outline", "cite_style_seed", "of_ymin", "of_ymax", "of_abs",
 )
 
 
@@ -87,6 +103,32 @@ def _plan_set(plan: Any, name: str, value: Any) -> None:
         setattr(plan, name, value)
     except (AttributeError, ValueError, TypeError):
         pass
+
+
+def draft_of(section: Any) -> Dict[str, Any]:
+    """把 OutlineSection 转成可编辑的会话草稿（纯 dict，便于 widget 双向绑定）。"""
+    keywords = list(getattr(section, "keywords", None) or [])
+    return {
+        "section_id": str(getattr(section, "section_id", "") or "S1"),
+        "title": str(getattr(section, "title", "") or ""),
+        "writing_points": str(getattr(section, "writing_points", "") or ""),
+        "lit_preference": str(getattr(section, "lit_preference", "") or "balanced"),
+        "keywords": ", ".join(keywords),
+        "hyde_anchor_text": str(getattr(section, "hyde_anchor_text", "") or ""),
+        "target_count": int(getattr(section, "target_count", 5) or 5),
+    }
+
+
+def seed_widget(key: str, default: Any) -> None:
+    """先写入 session_state 再创建控件：避免 value= 与 key= 冲突告警。"""
+    if key not in st.session_state:
+        st.session_state[key] = default
+
+
+def parse_keywords(text: str) -> List[str]:
+    """把「逗号 / 顿号 / 分号」分隔的检索词串拆成列表。"""
+    raw = str(text or "").replace("，", ",").replace("、", ",").replace("；", ",")
+    return [item.strip() for item in raw.split(",") if item.strip()]
 
 
 def _s2_core_query(plan: Any, query: str, max_words: int = 5) -> str:
@@ -319,6 +361,17 @@ def init_state() -> None:
         "eval_columns": [],
         "summary_report": None,
         "summary_diag": {},
+        "mode": "seed",
+        "outline_plan": None,
+        "outline_draft": [],
+        "outline_rows": [],
+        "outline_bundle": None,
+        "outline_diag": {},
+        "outline_counts": {},
+        "topic_in": "",
+        "paper_type_in": PAPER_TYPES[0],
+        "split_in": True,
+        "target_in": 5,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -390,7 +443,9 @@ with st.sidebar:
 # --------------------------------------------------------------------------- #
 st.header("Step 1 · 种子与需求")
 
-tab_file, tab_meta = st.tabs(["📄 上传文献文件", "🔍 输入 DOI / 标题"])
+tab_file, tab_meta, tab_topic = st.tabs(
+    ["📄 上传文献文件", "🔍 输入 DOI / 标题", "🎯 主题 / 大纲配文献"]
+)
 with tab_file:
     upload = st.file_uploader(
         "上传样本文献（.pdf / .txt / .md）",
@@ -431,6 +486,59 @@ with tab_meta:
         seed_doi_in = st.text_input("种子 DOI", placeholder="10.1038/nature12373", key="seed_doi_in")
     with c2:
         seed_title_in = st.text_input("种子标题（可选，用于反查 DOI）", key="seed_title_in")
+
+with tab_topic:
+    st.caption(
+        "给主题或拟定题目，自动生成写作大纲；每节自带英文检索词与虚拟锚点，"
+        "召回与精排都按节独立进行，最后统一编号。"
+    )
+    topic_in = st.text_input(
+        "主题 / 拟定题目",
+        key="topic_in",
+        placeholder="例：纳米金刚石活细胞温度测量的方法学综述",
+    )
+    tc1, tc2, tc3 = st.columns([2, 1, 1])
+    with tc1:
+        paper_type_in = st.selectbox("论文类型", PAPER_TYPES, key="paper_type_in")
+    with tc2:
+        target_in = st.slider("每节目标文献数", 1, 10, 5, key="target_in")
+    with tc3:
+        split_in = st.checkbox("按论文大纲分节配文献", value=True, key="split_in")
+    if st.button("🎯 生成写作大纲", type="primary", key="btn_outline_plan"):
+        topic_text = str(topic_in).strip()
+        if not topic_text:
+            st.error("请先填写主题或拟定题目")
+        else:
+            with st.spinner("生成写作大纲（LLM 优先，失败自动回落实体模板）…"):
+                try:
+                    outline = asyncio.run(
+                        rk.generate_topic_outline(
+                            topic_text,
+                            str(paper_type_in),
+                            bool(split_in),
+                            int(target_in),
+                            llm=make_llm(cfg),
+                        )
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    diag = build_diagnosis(error=exc)
+                    st.session_state["diag"] = diag
+                    render_diagnosis(diag, expand=True)
+                else:
+                    st.session_state["mode"] = "outline"
+                    st.session_state["outline_plan"] = outline
+                    st.session_state["outline_draft"] = [draft_of(section) for section in outline.sections]
+                    st.session_state["outline_rows"] = []
+                    st.session_state["outline_bundle"] = None
+                    st.session_state["outline_diag"] = {}
+                    st.session_state["outline_counts"] = {}
+                    st.session_state["plan"] = None
+                    st.session_state["bundle"] = None
+                    st.session_state["ranking"] = None
+                    st.session_state["rows"] = []
+                    st.session_state["diag"] = {}
+                    st.session_state["stage"] = 2
+                    st.rerun()
 
 req_in = st.text_area(
     "检索需求（写清方法 / 数据要求）",
@@ -497,6 +605,7 @@ if st.button("① 生成检索计划", type="primary", key="btn_plan"):
                     st.session_state["diag"] = diag
                     render_diagnosis(diag, expand=True)
                 else:
+                    st.session_state["mode"] = "seed"
                     st.session_state["plan"] = plan
                     st.session_state["submitted_doi"] = seed_doi
                     st.session_state["submitted_title"] = seed_title
@@ -861,6 +970,22 @@ if (
                     )
                 st.caption(f"已选 {len(export_rows)} 篇")
 
+            # ---- 标准引文一键复制（两种模式通用）------------------------- #
+            if export_rows:
+                st.markdown("**标准引文一键复制**")
+                seed_style = st.radio(
+                    "引文样式",
+                    STYLE_KEYS,
+                    format_func=lambda k: STYLE_LABELS.get(k, k),
+                    horizontal=True,
+                    key="cite_style_seed",
+                )
+                st.code(
+                    reference_list(export_rows, seed_style, number_by_global=False),
+                    language="text",
+                )
+                st.caption("按当前表格勾选顺序编号；元数据与链接均来自检索层，模型未参与。")
+
             # ---- 选中文献：跨篇总结 + 原文/关联数据直链 ------------------- #
             st.markdown("---")
             summary_clicked = st.button(
@@ -925,3 +1050,290 @@ if (
                     st.session_state["summary_report"],
                     st.session_state.get("submitted_req", ""),
                 )
+
+
+# --------------------------------------------------------------------------- #
+# 主题模式 · Step 2：大纲人工把关（可编辑章节 / 增删 / 改检索词）
+# --------------------------------------------------------------------------- #
+if st.session_state.get("mode") == "outline" and st.session_state["stage"] >= 2:
+    outline_plan = st.session_state.get("outline_plan")
+    if outline_plan is not None:
+        st.markdown("---")
+        st.header("Step 2 · 大纲人工把关")
+        st.caption(
+            "每节的标题、写作要点、文献倾向与英文检索词都直接决定召回与精排结果，"
+            "可以逐节修改、删除或新增后再开跑。"
+        )
+        draft: List[Dict[str, Any]] = list(st.session_state.get("outline_draft") or [])
+        if not draft:
+            st.warning("大纲章节为空：请回到 Step 1 重新生成，或在下方新增一节。")
+
+        for item in draft:
+            sid = str(item["section_id"])
+            seed_widget(f"os_title_{sid}", item["title"])
+            seed_widget(f"os_points_{sid}", item["writing_points"])
+            seed_widget(f"os_pref_{sid}", item["lit_preference"])
+            seed_widget(f"os_kw_{sid}", item["keywords"])
+            seed_widget(f"os_hyde_{sid}", item["hyde_anchor_text"])
+            seed_widget(f"os_count_{sid}", int(item["target_count"]))
+
+            header = f"{sid} · {st.session_state.get(f'os_title_{sid}', item['title']) or '未命名章节'}"
+            with st.expander(header, expanded=True):
+                e1, e2 = st.columns([3, 2])
+                with e1:
+                    st.text_input("章节标题", key=f"os_title_{sid}")
+                with e2:
+                    st.selectbox(
+                        "文献倾向",
+                        list(LIT_PREFERENCES.keys()),
+                        format_func=lambda k: LIT_PREFERENCES.get(k, k),
+                        key=f"os_pref_{sid}",
+                    )
+                st.text_area("写作要点 / 论证目标", key=f"os_points_{sid}", height=68)
+                k1, k2 = st.columns([3, 1])
+                with k1:
+                    st.text_input(
+                        "英文检索词（逗号分隔，2~3 组短词）",
+                        key=f"os_kw_{sid}",
+                        help="OpenAlex 分区召回用这些短词；同时参与离线打分。",
+                    )
+                with k2:
+                    st.number_input("本节目标文献数", min_value=1, max_value=15, key=f"os_count_{sid}")
+                st.text_area(
+                    f"虚拟锚点摘要（HyDE，{len(str(st.session_state.get(f'os_hyde_{sid}', '')).split())} 词）",
+                    key=f"os_hyde_{sid}",
+                    height=110,
+                    help="各节用它做 Embedding 粗排，保证「同方向、不同领域」的文献也能被捞出来。",
+                )
+                if st.button("🗑 删除本节", key=f"os_del_{sid}"):
+                    st.session_state["outline_draft"] = [
+                        d for d in draft if str(d["section_id"]) != sid
+                    ]
+                    for prefix in ("os_title_", "os_points_", "os_pref_", "os_kw_", "os_hyde_", "os_count_"):
+                        st.session_state.pop(f"{prefix}{sid}", None)
+                    st.rerun()
+
+        add_col, filter_col = st.columns([1, 3])
+        with add_col:
+            if st.button("➕ 新增一节", key="btn_outline_add"):
+                existing = {str(d["section_id"]) for d in draft}
+                numbers = [int(re.sub(r"\D", "", s) or 0) for s in existing] or [0]
+                new_id = f"S{max(numbers) + 1}"
+                draft.append(
+                    {
+                        "section_id": new_id,
+                        "title": "新增章节",
+                        "writing_points": "",
+                        "lit_preference": "balanced",
+                        "keywords": "",
+                        "hyde_anchor_text": "",
+                        "target_count": 5,
+                    }
+                )
+                st.session_state["outline_draft"] = draft
+                st.rerun()
+        with filter_col:
+            oc1, oc2, oc3 = st.columns(3)
+            with oc1:
+                of_ymin = st.number_input("年份下限(0=不限)", min_value=0, max_value=2100, value=0, key="of_ymin")
+            with oc2:
+                of_ymax = st.number_input("年份上限(0=不限)", min_value=0, max_value=2100, value=0, key="of_ymax")
+            with oc3:
+                of_abs = st.checkbox("必须有摘要", value=True, key="of_abs")
+
+        if st.button("🚀 按大纲召回并配文献", type="primary", key="btn_outline_run"):
+            if not draft:
+                st.error("至少保留一节才能配文献。")
+            else:
+                sections: List[OutlineSection] = []
+                for item in draft:
+                    sid = str(item["section_id"])
+                    if not str(st.session_state.get(f"os_title_{sid}", "")).strip():
+                        continue
+                    sections.append(
+                        OutlineSection(
+                            section_id=sid,
+                            title=str(st.session_state.get(f"os_title_{sid}", "")),
+                            writing_points=str(st.session_state.get(f"os_points_{sid}", "")),
+                            lit_preference=str(st.session_state.get(f"os_pref_{sid}", "balanced")),
+                            keywords=parse_keywords(st.session_state.get(f"os_kw_{sid}", "")),
+                            hyde_anchor_text=str(st.session_state.get(f"os_hyde_{sid}", "")),
+                            target_count=int(st.session_state.get(f"os_count_{sid}", 5) or 5),
+                        )
+                    )
+                if not sections:
+                    st.error("所有章节标题为空，无法开跑。")
+                else:
+                    global_kw = list(getattr(outline_plan, "global_pubmed_keywords", None) or [])
+                    if not global_kw:
+                        global_kw = rk._ascii_tokens(str(outline_plan.topic), 5)
+                    if not global_kw:
+                        for section in sections:
+                            global_kw.extend(section.keywords[:2])
+                    run_plan = TopicOutlinePlan(
+                        topic=str(outline_plan.topic),
+                        paper_type=str(outline_plan.paper_type),
+                        split_by_outline=bool(outline_plan.split_by_outline),
+                        sections=sections,
+                        global_pubmed_keywords=global_kw,
+                    )
+                    filters: Dict[str, object] = {"require_abstract": of_abs}
+                    if of_ymin:
+                        filters["year_min"] = int(of_ymin)
+                    if of_ymax:
+                        filters["year_max"] = int(of_ymax)
+                    llm_errors: List[Dict[str, Any]] = []
+                    try:
+                        with st.spinner("分区召回（OpenAlex 每节 1~2 次 + PubMed/S2 全局补漏）…"):
+                            outline_bundle = asyncio.run(
+                                rv.retrieve_by_outline(
+                                    run_plan,
+                                    email=str(cfg["email"]),
+                                    s2_key=str(cfg["s2_key"]),
+                                    enable_s2=bool(use_s2),
+                                    enable_pubmed=bool(use_pubmed),
+                                    filters=filters,
+                                    per_section_page=30,
+                                    global_s2=10,
+                                    global_pubmed=20,
+                                )
+                            )
+                        with st.spinner("各节 Embedding 粗排 + LLM 分区精排…"):
+                            outline_rows = asyncio.run(
+                                rk.rank_and_assign_sections(
+                                    run_plan,
+                                    outline_bundle.candidates,
+                                    embedder=embedder,
+                                    llm=make_llm(cfg),
+                                    total_limit=45,
+                                    error_log=llm_errors,
+                                )
+                            )
+                    except Exception as exc:  # noqa: BLE001
+                        diag = build_diagnosis(error=exc)
+                        st.session_state["outline_diag"] = diag
+                        render_diagnosis(diag, expand=True)
+                    else:
+                        st.session_state["outline_plan"] = run_plan
+                        st.session_state["outline_bundle"] = outline_bundle
+                        st.session_state["outline_rows"] = outline_rows
+                        st.session_state["outline_counts"] = outline_bundle.raw_counts
+                        st.session_state["outline_diag"] = build_diagnosis(
+                            bundle=outline_bundle, llm_errors=llm_errors
+                        )
+                        st.session_state["stage"] = 3
+                        st.rerun()
+
+
+# --------------------------------------------------------------------------- #
+# 主题模式 · Step 3：分节结果 + 引文一键复制 + 大纲导出
+# --------------------------------------------------------------------------- #
+if (
+    st.session_state.get("mode") == "outline"
+    and st.session_state["stage"] >= 3
+    and st.session_state.get("outline_plan") is not None
+):
+    st.markdown("---")
+    st.header("Step 3 · 分节文献配置")
+    outline_plan = st.session_state["outline_plan"]
+    outline_rows: List[Any] = list(st.session_state.get("outline_rows") or [])
+    outline_bundle = st.session_state.get("outline_bundle")
+    counts: Dict[str, Any] = st.session_state.get("outline_counts") or {}
+
+    if counts:
+        st.caption(
+            "召回：" + " · ".join(f"{k} {v}" for k, v in counts.items())
+            + f" ｜ 去重后候选池 {len(outline_bundle.candidates) if outline_bundle else 0} 篇"
+        )
+    stats = outline_stats(outline_rows)
+    st.caption(
+        f"共配到 {stats['total']} 篇 / {len(outline_plan.sections)} 节，"
+        f"其中开放获取 PDF {stats['pdf']} 篇。序号 [1]、[2]… 为全文统一编号，可直接用于正文标注。"
+    )
+
+    outline_diag = st.session_state.get("outline_diag") or {}
+    if outline_diag.get("severity") in ("error", "warning"):
+        render_diagnosis(outline_diag, expand=False)
+
+    if not outline_rows:
+        st.info(
+            "没有配到文献：可能是主题关键词过于生僻（可宽化英文检索词），"
+            "或硬条件过严（年份/必须有摘要）。展开下方诊断可看每一步损耗。"
+        )
+
+    for order, section in enumerate(outline_plan.sections, 1):
+        mine = [r for r in outline_rows if str(getattr(r, "section_id", "")) == section.section_id]
+        with st.expander(f"{order}. {section.title}（{len(mine)} 篇）", expanded=bool(mine)):
+            if section.writing_points:
+                st.caption(f"写作要点：{section.writing_points}")
+            if not mine:
+                st.caption("本节暂未配到文献，可调高每节目标数或换一组英文检索词后重跑。")
+                continue
+            for row in mine:
+                year = getattr(row, "year", None) or "年份未标注"
+                journal = str(getattr(row, "journal", "") or "")
+                cited = int(getattr(row, "cited_by_count", 0) or 0)
+                role = str(getattr(row, "citation_role", "") or "")
+                st.markdown(
+                    f"**[{row.global_index}] {row.title}**　{year}"
+                    + (f"　·　{journal}" if journal else "")
+                    + f"　·　被引 {cited}"
+                    + (f"　·　`{role}`" if role else "")
+                )
+                usage = str(getattr(row, "citation_usage", "") or "")
+                if usage:
+                    st.caption(f"本节可用论据：{usage}")
+                landing = str(getattr(row, "landing_url", "") or "")
+                pdf = str(getattr(row, "oa_pdf_url", "") or "")
+                links: List[str] = []
+                if pdf:
+                    links.append(f"📄 [原文 PDF]({pdf})")
+                if landing:
+                    links.append(f"🔗 [DOI 跳转]({landing})")
+                if links:
+                    st.markdown("　".join(links))
+                st.markdown("")
+
+    if outline_rows:
+        st.markdown("---")
+        st.subheader("标准引文一键复制")
+        style_key = st.radio(
+            "引文样式",
+            STYLE_KEYS,
+            format_func=lambda k: STYLE_LABELS.get(k, k),
+            horizontal=True,
+            key="cite_style_outline",
+        )
+        st.code(reference_list(outline_rows, style_key), language="text")
+        st.caption("引文由代码按 API 真实元数据拼装，模型未参与；序号与上方正文标注一致。")
+
+        outline_md = build_outline_markdown(outline_plan, outline_rows, style=style_key)
+        d1, d2, d3 = st.columns(3)
+        with d1:
+            st.download_button(
+                "⬇️ 下载带引文大纲 (.md)",
+                data=outline_md.encode("utf-8"),
+                file_name="lit_finder_outline.md",
+                mime="text/markdown",
+                key="dl_outline_md",
+            )
+        with d2:
+            st.download_button(
+                "⬇️ 下载对齐 .bib",
+                data=to_bibtex_aligned(outline_rows).encode("utf-8"),
+                file_name="lit_finder_outline.bib",
+                mime="application/x-bibtex",
+                key="dl_outline_bib",
+            )
+        with d3:
+            st.download_button(
+                "⬇️ 下载引文表 (.txt)",
+                data=reference_list(outline_rows, style_key).encode("utf-8"),
+                file_name="lit_finder_references.txt",
+                mime="text/plain",
+                key="dl_outline_txt",
+            )
+
+    if outline_diag:
+        with st.expander("分区召回与精排诊断"):
+            render_diagnosis(outline_diag, expand=True)

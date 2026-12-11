@@ -22,11 +22,16 @@ from schemas import (
     DIRECTION_COLUMN,
     NOT_MENTIONED,
     EvaluationBatch,
+    OutlineSection,
     PaperCandidate,
     PaperEvaluation,
     PerspectivePreset,
     ResultRow,
     SearchPlan,
+    SectionEvalBatch,
+    SectionPaperEval,
+    SectionPaperRow,
+    TopicOutlinePlan,
     directions_to_en,
 )
 
@@ -407,10 +412,23 @@ class LLMClient:
             "reference_directions": [str(d) for d in (reference_directions or ())],
             "anchor_focus": anchor_focus or "",
             "ignore_context": ignore_context or "",
-            "papers": [c.to_llm_payload() for c in candidates],  # 白名单，绝不含 URL/DOI
+            "papers": [_llm_paper(c) for c in candidates],  # 白名单 + 网址擦除，绝不含 URL/DOI
         }
         batch = await self._structured(EVAL_SYSTEM, json.dumps(payload, ensure_ascii=False), EvaluationBatch)
         return _align_evaluations(batch.evaluations, candidates, columns)
+
+
+def _llm_paper(candidate: PaperCandidate) -> Dict[str, Any]:
+    """送模型的单篇载荷：白名单字段 + 文本内网址擦除。
+
+    to_llm_payload() 已经从结构上剔除了 doi / landing_url / oa_pdf_url，
+    但摘要正文里偶尔会夹带作者的 "data available at http://..." 之类网址，
+    这里再擦一遍，确保模型连字符串层面的链接都接触不到。
+    """
+    payload = candidate.to_llm_payload()
+    payload["title"] = _scrub_urls(payload.get("title", ""))
+    payload["abstract"] = _scrub_urls(payload.get("abstract", ""))
+    return payload
 
 
 def _align_evaluations(
@@ -901,7 +919,7 @@ def to_bibtex(rows: Sequence[ResultRow]) -> str:
             ("doi", r.doi or ""),
             ("url", r.landing_url),
         ]
-        body = "\n".join(
+        body = ",\n".join(
             f"  {k} = {{{v}}}" for k, v in fields if v
         )
         entries.append(f"@article{{{_bibtex_key(r)},\n{body}\n}}")
@@ -963,8 +981,9 @@ def to_summary_paper(row: Any, abstract: str = "", **extra: Any) -> SummaryPaper
 
 
 def _scrub_urls(text: Any) -> str:
-    """把文本里的网址替换成占位符，确保 LLM 既看不到也不能改写链接。"""
-    return re.sub(r"https?://\S+", "[链接已移除]", str(text or ""))
+    """把文本里的网址与裸 DOI 替换成占位符，确保 LLM 既看不到也不能改写链接。"""
+    cleaned = re.sub(r"https?://\S+", "[链接已移除]", str(text or ""))
+    return re.sub(r"\b10\.\d{4,9}/[^\s,;)\]]+", "[DOI 已移除]", cleaned)
 
 
 def _plan_attr(plan: Any, name: str, default: Any) -> Any:
@@ -1122,3 +1141,509 @@ async def summarize_selected(
     if not text:
         return _deterministic_summary(payload, reason="LLM 返回空内容")
     return text
+
+
+# --------------------------------------------------------------------------- #
+# 主题 / 大纲驱动配文献（v1.2）
+#
+# 红线与既有链路一致：LLM 只拿到「章节描述 + 白名单文献字段」，
+# 任何 URL / DOI / 落地页都不进 payload；真实链接最后由代码按 internal_id 回填。
+# --------------------------------------------------------------------------- #
+OUTLINE_SYSTEM = """你是学术写作大纲规划器。根据用户给出的主题与论文类型，规划章节并给出每节的检索策略。
+硬性规则：
+1. 不要编造具体文献、作者、年份或数据；只规划章节结构与检索词。
+2. 章节标题与写作要点用中文；keywords 必须是英文短词（2~3 个单词一组，不要整句），2~3 组。
+3. hyde_anchor_text 必须是 80~120 个英文单词的「理想文献摘要」（虚拟锚点），描述这一节希望引用什么样的研究，
+   只写这类研究通常具备的方法/数据/结论特征，不要写具体论文名或链接。
+4. 严禁输出任何 URL、DOI 或链接。
+5. 只输出一个 JSON 对象：{"topic": 字符串, "paper_type": 字符串, "split_by_outline": true/false,
+   "sections": [{"section_id": "S1", "title": 字符串, "writing_points": 字符串,
+   "lit_preference": "classic_review|recent_empirical|method_data|balanced",
+   "keywords": [字符串], "hyde_anchor_text": 字符串, "target_count": 数字}],
+   "global_pubmed_keywords": [字符串]}
+6. split_by_outline 为 true 时给 3~5 节；为 false 时只给 1 节（整篇合一）。
+7. lit_preference 含义：classic_review=高引经典综述、recent_empirical=近 3 年最新实证、
+   method_data=方法与数据支撑、balanced=均衡。
+"""
+
+SECTION_EVAL_SYSTEM = """你是学术配文助手。给定论文大纲中的一节，判断候选文献在该节的可用性。
+硬性规则：
+1. 只能依据每篇文献的 title / abstract / 年份 / 被引判断，摘要没写的信息一律按「摘要未提及」处理，不得猜。
+2. 严禁输出任何 URL、DOI 或链接。
+3. relevance_score 为 0~10 的浮点数，表示该文献对这一节的写作价值。
+4. citation_role 只能取以下之一：经典奠基 / 权威综述 / 最新实证 / 方法/数据支撑 / 争议/对比观点。
+5. citation_usage 用一句中文说明「这篇能支撑本节哪个论点、建议引在什么位置」，不超过 60 字。
+6. 只输出 JSON：{"evaluations": [{"internal_id": 字符串, "section_id": 字符串,
+   "relevance_score": 数字, "citation_role": 字符串, "citation_usage": 字符串}]}
+"""
+
+# 不同论文类型的默认章节骨架（离线兜底 / LLM 失败时使用）
+_OUTLINE_TEMPLATES: Dict[str, List[Tuple[str, str, str]]] = {
+    "学术综述": [
+        ("研究背景与问题界定", "交代领域现状、核心概念与本文要回答的问题。", "classic_review"),
+        ("国内外研究现状", "按技术路线梳理已有工作，指出代表性成果与共识。", "classic_review"),
+        ("关键方法与技术路线", "对比主流方法的模型结构、训练方式与适用边界。", "method_data"),
+        ("数据、评价与实证结果", "总结常用数据集、评价指标与已报道的性能区间。", "recent_empirical"),
+        ("挑战与未来方向", "归纳局限性、争议点与可行的下一步研究。", "recent_empirical"),
+    ],
+    "实证研究论文": [
+        ("引言与研究问题", "提出研究缺口与假设。", "classic_review"),
+        ("文献回顾与理论框架", "梳理理论来源与既有实证结论。", "classic_review"),
+        ("研究方法与数据", "说明样本、变量、模型设定与识别策略。", "method_data"),
+        ("结果与稳健性检验", "报告主结果与对照/稳健性证据。", "recent_empirical"),
+        ("结论与局限", "总结贡献、边界条件与未解决的问题。", "balanced"),
+    ],
+    "开题报告": [
+        ("选题背景与意义", "说明问题来源、研究价值与现实需求。", "classic_review"),
+        ("研究现状与缺口", "综述已有工作并指出尚未解决之处。", "classic_review"),
+        ("研究目标与内容", "拆解研究问题、章节安排与预期产出。", "balanced"),
+        ("研究方法与数据来源", "给出技术路线、数据获取与可行性论证。", "method_data"),
+        ("进度安排与预期成果", "说明时间计划、风险与应对。", "balanced"),
+    ],
+    "行业/政策分析": [
+        ("行业概况与发展阶段", "描述市场规模、产业链与关键参与者。", "balanced"),
+        ("政策演进与监管框架", "梳理政策脉络与监管要点。", "classic_review"),
+        ("现状问题与数据证据", "用统计数据指出结构性矛盾。", "recent_empirical"),
+        ("国际经验比较", "对比其他市场的做法与效果。", "recent_empirical"),
+        ("对策建议", "给出可执行的政策/商业建议。", "balanced"),
+    ],
+}
+
+_HYDE_FILLER: Dict[str, str] = {
+    "classic_review": (
+        "Seminal and highly cited studies are expected, with explicit theoretical framing and widely "
+        "adopted terminology. The work should define key concepts, summarize prior evidence, and "
+        "establish the canonical baselines that later studies compare against. Reviews and position "
+        "papers that consolidate a field are especially relevant, as they provide the vocabulary and "
+        "the causal arguments that a background section needs. Reported claims should trace back to "
+        "primary studies rather than blog posts or vendor documentation."
+    ),
+    "recent_empirical": (
+        "Recent empirical studies are expected, reporting newly collected data, contemporary cohorts "
+        "or benchmarks, and transparent evaluation protocols. Results should include effect sizes or "
+        "performance metrics together with ablation studies, confidence intervals, and robustness "
+        "checks against reasonable alternatives. Studies that publish their code, data, or "
+        "pre-registration details are preferred, because they allow the reported numbers to be "
+        "verified and compared across settings."
+    ),
+    "method_data": (
+        "Methodological and data-oriented studies are expected, describing model architecture or "
+        "analytical pipeline, dataset construction, preprocessing, feature design, and reproducible "
+        "implementation details. Papers should state sample sizes, inclusion criteria, hardware or "
+        "instrument settings, and the exact evaluation split, so that the protocol can be reproduced "
+        "in a different laboratory. Availability statements pointing to public repositories are a "
+        "strong signal of practical reusability."
+    ),
+    "balanced": (
+        "A balanced mix of foundational and recent work is expected, covering problem definition, "
+        "representative methods, data resources, and evaluation practice. The section should be "
+        "supportable by both classic references that established the framing and up-to-date evidence "
+        "that reports current performance. Studies are expected to describe their data sources and "
+        "limitations explicitly, so that claims can be qualified rather than accepted at face value."
+    ),
+}
+
+
+def _ascii_tokens(text: str, limit: int = 6) -> List[str]:
+    """从主题里抽可用作英文检索词的原样英文片段（中文主题返回空）。"""
+    tokens: List[str] = []
+    for token in re.findall(r"[A-Za-z][A-Za-z\-]{2,}", str(text or "")):
+        low = token.lower()
+        if low not in {t.lower() for t in tokens}:
+            tokens.append(token)
+    return tokens[:limit]
+
+
+_PREF_KEYWORDS: Dict[str, List[str]] = {
+    "classic_review": ["seminal review", "foundational theory", "highly cited overview"],
+    "recent_empirical": ["recent empirical", "latest results", "cohort study"],
+    "method_data": ["benchmark dataset", "method evaluation", "experimental protocol"],
+    "balanced": ["research review", "empirical study", "method comparison"],
+}
+
+
+def _fallback_keywords(topic: str, section_title: str, preference: str = "balanced") -> List[str]:
+    """英文检索词兜底：优先用主题里的英文词，其次按该节文献倾向给差异化短词。
+
+    差异化很关键：各节关键词如果完全相同，离线模式下各节得分会全部打平，
+    跨节去重就会把文献全塞进第一节。
+    """
+    base = _ascii_tokens(topic, 4)
+    pool = list(_PREF_KEYWORDS.get(preference, _PREF_KEYWORDS["balanced"]))
+    if base:
+        derived = [" ".join(base[i : i + 2]) for i in range(0, len(base), 2)][:2]
+        derived.append(f"{base[0].lower()} {pool[0]}")
+        return derived[:3]
+    return pool
+
+
+def _deterministic_outline(
+    topic: str, paper_type: str, split_by_outline: bool, target_per_section: int
+) -> TopicOutlinePlan:
+    """离线 / LLM 失败时的确定性大纲：固定骨架 + 由主题派生的英文锚点。"""
+    skeleton = _OUTLINE_TEMPLATES.get(paper_type, _OUTLINE_TEMPLATES["学术综述"])
+    if not split_by_outline:
+        skeleton = [
+            (
+                f"{topic}：整体研究现状",
+                "把背景、方法、数据与结论合并为一节，按主题整体配文献。",
+                "balanced",
+            )
+        ]
+    sections: List[OutlineSection] = []
+    english_topic = " ".join(_ascii_tokens(topic, 5)) or "the research topic"
+    for index, (title, points, preference) in enumerate(skeleton, 1):
+        keywords = _fallback_keywords(topic, title, preference)
+        hyde = (
+            f"This section focuses on {title} in the context of {english_topic}. "
+            + _HYDE_FILLER.get(preference, _HYDE_FILLER["balanced"])
+            + " Studies are expected to report concrete methods, data sources, and quantitative "
+            "outcomes, and to state their limitations explicitly."
+        )
+        sections.append(
+            OutlineSection(
+                section_id=f"S{index}",
+                title=title,
+                writing_points=points,
+                lit_preference=preference,  # type: ignore[arg-type]
+                keywords=keywords,
+                hyde_anchor_text=hyde,
+                target_count=target_per_section,
+            )
+        )
+    return TopicOutlinePlan(
+        topic=topic,
+        paper_type=paper_type,
+        split_by_outline=split_by_outline,
+        sections=sections,
+        global_pubmed_keywords=_ascii_tokens(topic, 5),
+    )
+
+
+def _normalise_outline(
+    plan: TopicOutlinePlan,
+    topic: str,
+    paper_type: str,
+    split_by_outline: bool,
+    target_per_section: int,
+) -> TopicOutlinePlan:
+    """以用户输入为准收敛 LLM 结果：主题/类型/分节数/每节目标数。"""
+    plan.topic = topic
+    plan.paper_type = paper_type
+    plan.split_by_outline = split_by_outline
+    sections = list(plan.sections)
+    if not split_by_outline:
+        sections = sections[:1]
+    elif len(sections) < 3:
+        # LLM 只给 1~2 节时分节模式名不副实，用模板补足到 3 节
+        extra = _deterministic_outline(topic, paper_type, True, target_per_section).sections
+        sections = sections + [s for s in extra if all(s.title != x.title for x in sections)]
+    sections = sections[:5]
+    for index, section in enumerate(sections, 1):
+        section.section_id = f"S{index}"
+        section.target_count = max(1, min(15, int(target_per_section)))
+        if not section.keywords:
+            section.keywords = _fallback_keywords(topic, section.title, section.lit_preference)
+        if not section.hyde_anchor_text:
+            section.hyde_anchor_text = (
+                f"This section focuses on {section.title} regarding "
+                f"{' '.join(_ascii_tokens(topic, 5)) or 'the research topic'}. "
+                + _HYDE_FILLER.get(section.lit_preference, _HYDE_FILLER["balanced"])
+            )
+    plan.sections = sections
+    if not plan.global_pubmed_keywords:
+        plan.global_pubmed_keywords = _ascii_tokens(topic, 5)
+    return plan
+
+
+async def generate_topic_outline(
+    topic: str,
+    paper_type: str = "学术综述",
+    split_by_outline: bool = True,
+    target_per_section: int = 5,
+    llm: Any = None,
+) -> TopicOutlinePlan:
+    """生成大纲：LLM 优先，离线/失败回落确定性模板（不抛异常）。"""
+    topic = str(topic or "").strip()
+    if not topic:
+        raise ValueError("主题不能为空")
+    target_per_section = max(1, min(15, int(target_per_section)))
+
+    if llm is None or getattr(llm, "mode", "mock") != "llm":
+        return _deterministic_outline(topic, paper_type, split_by_outline, target_per_section)
+
+    payload = json.dumps(
+        {
+            "topic": topic,
+            "paper_type": paper_type,
+            "split_by_outline": split_by_outline,
+            "target_per_section": target_per_section,
+        },
+        ensure_ascii=False,
+    )
+    try:
+        plan = await llm._structured(OUTLINE_SYSTEM, payload, TopicOutlinePlan)
+    except Exception as exc:  # noqa: BLE001 - 大纲失败不能挡住流程
+        err = exc if isinstance(exc, LLMError) else classify_llm_error(exc)
+        logger.warning("[outline] LLM 生成大纲失败（%s）：%s", err.kind, err)
+        return _deterministic_outline(topic, paper_type, split_by_outline, target_per_section)
+    return _normalise_outline(plan, topic, paper_type, split_by_outline, target_per_section)
+
+
+def _mock_section_eval(candidate: PaperCandidate, section: OutlineSection) -> SectionPaperEval:
+    """离线分区精排：用短词覆盖率打分，角色由该节偏好决定。"""
+    keywords = [str(k).lower() for k in (section.keywords or []) if str(k).strip()]
+    haystack = f"{candidate.title} {candidate.abstract}".lower()
+    hits = sum(1 for k in keywords if k and k in haystack)
+    coverage = hits / max(1, len(keywords))
+    score = round(min(10.0, 3.0 + 6.0 * coverage), 2)
+    role_by_pref = {
+        "classic_review": "经典奠基" if candidate.cited_by_count >= 100 else "权威综述",
+        "recent_empirical": "最新实证",
+        "method_data": "方法/数据支撑",
+        "balanced": "方法/数据支撑",
+    }
+    return SectionPaperEval(
+        internal_id=candidate.internal_id,
+        section_id=section.section_id,
+        relevance_score=score,
+        citation_role=role_by_pref.get(section.lit_preference, "方法/数据支撑"),
+        citation_usage=(
+            f"可在「{section.title}」中作为{'方法' if '方法' in section.title else '论据'}参考，"
+            f"摘要与本节关键词重合 {hits}/{max(1, len(keywords))}。"
+        ),
+    )
+
+
+def _align_section_evals(
+    evals: Sequence[SectionPaperEval],
+    candidates: Sequence[PaperCandidate],
+    section_id: str,
+) -> List[SectionPaperEval]:
+    """按 internal_id 对齐：缺失的补 0 分，多余的丢弃，section_id 以代码为准。"""
+    by_id = {e.internal_id: e for e in evals}
+    out: List[SectionPaperEval] = []
+    for candidate in candidates:
+        found = by_id.get(candidate.internal_id)
+        if found is None:
+            found = SectionPaperEval(
+                internal_id=candidate.internal_id,
+                section_id=section_id,
+                relevance_score=0.0,
+                citation_role="方法/数据支撑",
+                citation_usage="模型未返回该篇的判定，已按 0 分处理。",
+            )
+        found.section_id = section_id
+        out.append(found)
+    return out
+
+
+async def _eval_section(
+    llm: Any,
+    candidates: Sequence[PaperCandidate],
+    section: OutlineSection,
+    topic: str,
+    error_log: Optional[List[Dict[str, Any]]] = None,
+) -> List[SectionPaperEval]:
+    if not candidates:
+        return []
+    if llm is None or getattr(llm, "mode", "mock") != "llm":
+        return [_mock_section_eval(c, section) for c in candidates]
+
+    payload = {
+        "topic": topic,
+        "section": {
+            "section_id": section.section_id,
+            "title": section.title,
+            "writing_points": section.writing_points,
+            "lit_preference": section.lit_preference,
+        },
+        # 白名单：绝不含 URL / DOI / 落地页
+        "papers": [_llm_paper(c) for c in candidates],
+    }
+    try:
+        batch = await llm._structured(
+            SECTION_EVAL_SYSTEM, json.dumps(payload, ensure_ascii=False), SectionEvalBatch
+        )
+    except Exception as exc:  # noqa: BLE001 - 单节失败只影响本节
+        err = exc if isinstance(exc, LLMError) else classify_llm_error(exc)
+        logger.warning("[section_eval] %s 精排失败（%s）：%s", section.section_id, err.kind, err)
+        if error_log is not None:
+            record: Dict[str, Any] = {"阶段": f"分区精排 {section.section_id}", "批次": [c.internal_id for c in candidates]}
+            record.update(err.as_dict())
+            error_log.append(record)
+        return [
+            SectionPaperEval(
+                internal_id=c.internal_id,
+                section_id=section.section_id,
+                relevance_score=0.0,
+                citation_role="方法/数据支撑",
+                citation_usage=f"本节精排失败（{err.label}），已按 0 分处理。",
+            )
+            for c in candidates
+        ]
+    return _align_section_evals(batch.evaluations, candidates, section.section_id)
+
+
+async def rank_and_assign_sections(
+    outline_plan: TopicOutlinePlan,
+    candidates: Sequence[PaperCandidate],
+    *,
+    embedder: Embedder,
+    llm: Any = None,
+    total_limit: int = 45,
+    per_section_cap: int = 10,
+    top_n_extra: int = 4,
+    error_log: Optional[List[Dict[str, Any]]] = None,
+) -> List[SectionPaperRow]:
+    """各节用自己的虚拟锚点粗排 → 分区精排 → 跨节去重 → 全局连续编号。"""
+    sections = list(getattr(outline_plan, "sections", None) or [])
+    pool = list(candidates)
+    if not sections or not pool:
+        return []
+
+    anchors = [
+        str(section.hyde_anchor_text or "").strip()
+        or f"{section.title}. {' '.join(section.keywords or [])}"
+        for section in sections
+    ]
+    docs = [f"{c.title}. {c.abstract}" for c in pool]
+    vectors = await embedder.embed(anchors + docs)
+    anchor_vecs = vectors[: len(anchors)]
+    doc_vecs = vectors[len(anchors) :]
+
+    coarse: Dict[str, Dict[str, float]] = {}
+    rank_pos: Dict[str, Dict[str, int]] = {}
+    per_section: Dict[str, List[PaperCandidate]] = {}
+    union: Dict[str, PaperCandidate] = {}
+    best_coarse: Dict[str, float] = {}
+
+    for index, section in enumerate(sections):
+        sims = doc_vecs @ anchor_vecs[index]
+        ranked = sorted(
+            zip(pool, sims.tolist()), key=lambda pair: -pair[1]
+        )
+        take = max(1, min(int(section.target_count) + int(top_n_extra), int(per_section_cap)))
+        picked = ranked[:take]
+        per_section[section.section_id] = [c for c, _ in picked]
+        coarse[section.section_id] = {c.internal_id: float(score) for c, score in ranked}
+        rank_pos[section.section_id] = {c.internal_id: pos for pos, (c, _) in enumerate(ranked)}
+        for candidate, score in picked:
+            union.setdefault(candidate.internal_id, candidate)
+            best_coarse[candidate.internal_id] = max(best_coarse.get(candidate.internal_id, 0.0), float(score))
+
+    # 总精排上限：超出时按「各节最高粗排分」保留最强的 45 篇
+    if len(union) > total_limit:
+        keep = sorted(union, key=lambda cid: -best_coarse.get(cid, 0.0))[:total_limit]
+        keep_set = set(keep)
+        union = {cid: cand for cid, cand in union.items() if cid in keep_set}
+        for sid in list(per_section):
+            per_section[sid] = [c for c in per_section[sid] if c.internal_id in keep_set]
+
+    # 分区精排（各节独立并发）
+    eval_lists = await asyncio.gather(
+        *[
+            _eval_section(llm, per_section.get(section.section_id, []), section, outline_plan.topic, error_log)
+            for section in sections
+        ],
+        return_exceptions=True,
+    )
+    evaluated: List[SectionPaperEval] = []
+    for section, result in zip(sections, eval_lists):
+        if isinstance(result, BaseException):
+            logger.warning("[section_eval] %s 异常：%s", section.section_id, result)
+            continue
+        evaluated.extend(result)
+
+    # 跨节去重：同一篇只归属得分最高的那一节
+    best_eval: Dict[str, SectionPaperEval] = {}
+    for item in evaluated:
+        current = best_eval.get(item.internal_id)
+        if current is None:
+            best_eval[item.internal_id] = item
+            continue
+        gap = item.relevance_score - current.relevance_score
+        if gap > 1e-9:
+            best_eval[item.internal_id] = item
+        elif abs(gap) <= 1e-9:
+            # 同分时归给「在该节内粗排位次更靠前」的一节，
+            # 避免离线模式全打平时所有文献都被第一节吃掉。
+            mine = rank_pos.get(item.section_id, {}).get(item.internal_id, 999)
+            theirs = rank_pos.get(current.section_id, {}).get(current.internal_id, 999)
+            if mine < theirs:
+                best_eval[item.internal_id] = item
+
+    eval_by_section: Dict[str, Dict[str, SectionPaperEval]] = {}
+    for item in evaluated:
+        eval_by_section.setdefault(item.section_id, {})[item.internal_id] = item
+
+    index_by_id = {c.internal_id: c for c in union.values()}
+    assigned: set = set()
+    rows: List[SectionPaperRow] = []
+    counter = 0
+
+    for section in sections:
+        sid = section.section_id
+        target = max(1, int(section.target_count))
+        mine = [e for e in best_eval.values() if e.section_id == sid]
+        mine.sort(
+            key=lambda e: (-e.relevance_score, -coarse.get(sid, {}).get(e.internal_id, 0.0))
+        )
+        chosen: List[SectionPaperEval] = []
+        for item in mine:
+            if len(chosen) >= target:
+                break
+            if item.internal_id in assigned:
+                continue
+            chosen.append(item)
+            assigned.add(item.internal_id)
+
+        # 补位：本节自己的粗排列表里还有没被别的章节认领的文献时补进来，
+        # 避免「top-k 各节高度重叠 + 跨节去重」把某节留空。
+        if len(chosen) < target:
+            for candidate in per_section.get(sid, []):
+                if len(chosen) >= target:
+                    break
+                if candidate.internal_id in assigned:
+                    continue
+                item = eval_by_section.get(sid, {}).get(candidate.internal_id)
+                if item is None:
+                    item = _mock_section_eval(candidate, section)
+                chosen.append(item)
+                assigned.add(candidate.internal_id)
+
+        for item in chosen:
+            candidate = index_by_id.get(item.internal_id)
+            if candidate is None:
+                continue
+            counter += 1
+            score = float(item.relevance_score)
+            rows.append(
+                SectionPaperRow(
+                    internal_id=candidate.internal_id,
+                    title=candidate.title,
+                    year=candidate.year,
+                    journal=candidate.journal,
+                    authors=list(candidate.authors),
+                    source=candidate.source,
+                    doi=candidate.doi,
+                    landing_url=candidate.landing_url,
+                    oa_pdf_url=candidate.oa_pdf_url,
+                    coarse_score=float(coarse.get(sid, {}).get(candidate.internal_id, 0.0)),
+                    rerank_score=float(coarse.get(sid, {}).get(candidate.internal_id, 0.0)),
+                    relevance_score=score,
+                    relevance_reason=item.citation_usage,
+                    extracted={},
+                    section_id=sid,
+                    global_index=counter,
+                    citation_role=item.citation_role,
+                    citation_usage=item.citation_usage,
+                    section_score=score,
+                    cited_by_count=int(getattr(candidate, "cited_by_count", 0) or 0),
+                )
+            )
+    logger.info(
+        "分区配文献：%d 节 / 候选 %d 篇 / 精排 %d 篇 / 入选 %d 篇",
+        len(sections), len(pool), len(evaluated), len(rows),
+    )
+    return rows

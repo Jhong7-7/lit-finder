@@ -1,0 +1,268 @@
+"""确定性引文格式化与导出（GB/T 7714 / APA 7 / BibTeX / 大纲 Markdown）。
+
+红线：这里只读 ResultRow / SectionPaperRow 上已经回填好的真实元数据，
+纯字符串拼装，不调用 LLM，也不改写任何 URL —— 链接原样取自检索层。
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Dict, List, Sequence
+
+STYLE_LABELS: Dict[str, str] = {
+    "gbt7714": "GB/T 7714（国标）",
+    "apa": "APA（第 7 版简化）",
+}
+STYLE_KEYS: List[str] = list(STYLE_LABELS.keys())
+
+
+def _clean(value: Any) -> str:
+    return "" if value is None else str(value).strip()
+
+
+def _authors(row: Any) -> List[str]:
+    raw = getattr(row, "authors", None) or []
+    return [_clean(a) for a in raw if _clean(a)]
+
+
+def _index_of(row: Any, fallback: int) -> int:
+    index = getattr(row, "global_index", 0) or 0
+    try:
+        index = int(index)
+    except (TypeError, ValueError):
+        index = 0
+    return index or fallback
+
+
+# --------------------------------------------------------------------------- #
+# GB/T 7714-2015（简化：无卷期页码时只到年份）
+# --------------------------------------------------------------------------- #
+def _gbt_authors(authors: Sequence[str]) -> str:
+    if not authors:
+        return "佚名"
+    head = list(authors[:3])
+    text = ", ".join(head)
+    if len(authors) > 3:
+        text += ", 等"
+    return text
+
+
+def gbt7714_entry(row: Any, index: int) -> str:
+    """[2] 作者1, 作者2, 作者3, 等. 题名[J]. 刊名, 年份. DOI: xxx."""
+    title = _clean(getattr(row, "title", "")) or "题名不详"
+    journal = _clean(getattr(row, "journal", ""))
+    year = getattr(row, "year", None)
+    year_text = str(year) if year else "出版年不详"
+    tail = [part for part in (journal, year_text) if part]
+    entry = f"[{index}] {_gbt_authors(_authors(row))}. {title}[J]. " + ", ".join(tail) + "."
+    doi = _clean(getattr(row, "doi", ""))
+    if doi:
+        entry += f" DOI: {doi}."
+    return entry
+
+
+# --------------------------------------------------------------------------- #
+# APA 7（简化：作者、年份、题名、刊名、DOI）
+# --------------------------------------------------------------------------- #
+def _apa_person(name: str) -> str:
+    """'John R. Smith' -> 'Smith, J. R.'；单名保持原样。"""
+    text = _clean(name).replace("　", " ")
+    if not text:
+        return ""
+    tokens = [tok for tok in re.split(r"\s+", text) if tok]
+    if len(tokens) == 1:
+        return tokens[0]
+    surname = tokens[-1]
+    initials = []
+    for token in tokens[:-1]:
+        letters = [ch for ch in token if ch.isalpha()]
+        if letters:
+            initials.append(f"{letters[0].upper()}.")
+    return f"{surname}, {' '.join(initials)}".strip().rstrip(",")
+
+
+def _apa_authors(authors: Sequence[str]) -> str:
+    people = [_apa_person(a) for a in authors if _apa_person(a)]
+    if not people:
+        return ""
+    if len(people) == 1:
+        return people[0]
+    if len(people) <= 6:
+        return ", ".join(people[:-1]) + f", & {people[-1]}"
+    return ", ".join(people[:6]) + ", et al."
+
+
+def apa_entry(row: Any, index: int) -> str:
+    """[2] Smith, J., & Lee, K. (2020). Title. Journal. https://doi.org/xxx"""
+    title = _clean(getattr(row, "title", "")) or "Untitled"
+    year = getattr(row, "year", None)
+    year_text = f"({year})" if year else "(n.d.)"
+    authors = _apa_authors(_authors(row))
+    if authors:
+        entry = f"[{index}] {authors} {year_text}. {title}."
+    else:
+        # APA：无作者时以题名顶到作者位
+        entry = f"[{index}] {title}. {year_text}."
+    journal = _clean(getattr(row, "journal", ""))
+    if journal:
+        entry += f" {journal}."
+    doi = _clean(getattr(row, "doi", ""))
+    if doi:
+        entry += f" https://doi.org/{doi}"
+    return entry
+
+
+def format_reference(row: Any, style: str = "gbt7714", index: int = 1) -> str:
+    """按样式生成单条带序号引文。未知样式回落 GB/T 7714。"""
+    if str(style).lower() in {"apa", "apa7", "apa-7"}:
+        return apa_entry(row, index)
+    return gbt7714_entry(row, index)
+
+
+def reference_list(rows: Sequence[Any], style: str = "gbt7714", number_by_global: bool = True) -> str:
+    """按序号排好的纯文本参考文献表（可直接复制进 Word）。"""
+    lines: List[str] = []
+    for position, row in enumerate(rows, 1):
+        index = _index_of(row, position) if number_by_global else position
+        lines.append(format_reference(row, style, index))
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- #
+# 与序号对齐的 BibTeX
+# --------------------------------------------------------------------------- #
+def _bib_key(row: Any, index: int) -> str:
+    authors = _authors(row)
+    surname = ""
+    if authors:
+        surname = re.sub(r"[^A-Za-z]", "", authors[0].split()[-1]) or ""
+    year = _clean(getattr(row, "year", "")) or "nd"
+    word = ""
+    title = _clean(getattr(row, "title", ""))
+    if title:
+        for token in title.split():
+            cleaned = re.sub(r"[^A-Za-z]", "", token)
+            if len(cleaned) >= 4:
+                word = cleaned[:8].lower()
+                break
+    return f"Ref{index:02d}{surname.capitalize() or 'Paper'}{year}{word}"
+
+
+def to_bibtex_aligned(rows: Sequence[Any], style_key: str = "ref") -> str:
+    """序号对齐的 .bib：key 前缀 Ref01/Ref02…，并用 note 字段记录序号。"""
+    entries: List[str] = []
+    for position, row in enumerate(rows, 1):
+        index = _index_of(row, position)
+        authors = " and ".join(_authors(row)[:10]) or "Unknown"
+        fields = [
+            ("author", authors),
+            ("title", _clean(getattr(row, "title", ""))),
+            ("journal", _clean(getattr(row, "journal", ""))),
+            ("year", _clean(getattr(row, "year", ""))),
+            ("doi", _clean(getattr(row, "doi", ""))),
+            ("url", _clean(getattr(row, "landing_url", ""))),
+            ("note", f"[{index}] {style_key}".strip()),
+        ]
+        pairs = [(key, value) for key, value in fields if value]
+        body = ",\n".join(f"  {key} = {{{value}}}" for key, value in pairs)
+        entries.append(f"@article{{{_bib_key(row, index)},\n{body}\n}}")
+    return "\n\n".join(entries)
+
+
+# --------------------------------------------------------------------------- #
+# 带引文大纲
+# --------------------------------------------------------------------------- #
+def _links_line(row: Any) -> str:
+    landing = _clean(getattr(row, "landing_url", ""))
+    pdf = _clean(getattr(row, "oa_pdf_url", "") or "")
+    parts: List[str] = []
+    if landing:
+        parts.append(f"[DOI 落地页]({landing})")
+    if pdf:
+        parts.append(f"[开放获取 PDF]({pdf})")
+    return " ｜ ".join(parts)
+
+
+def build_outline_markdown(
+    outline_plan: Any,
+    rows: Sequence[Any],
+    *,
+    style: str = "gbt7714",
+) -> str:
+    """按章节输出标题、写作要点、内嵌 [n] 标注、可用论据，文末附参考文献与链接。"""
+    topic = _clean(getattr(outline_plan, "topic", "")) or "未命名主题"
+    paper_type = _clean(getattr(outline_plan, "paper_type", ""))
+    sections = list(getattr(outline_plan, "sections", None) or [])
+    by_section: Dict[str, List[Any]] = {}
+    for row in rows:
+        by_section.setdefault(_clean(getattr(row, "section_id", "")), []).append(row)
+
+    lines: List[str] = [f"# {topic}", ""]
+    meta = [part for part in (f"论文类型：{paper_type}" if paper_type else "", f"文献 {len(rows)} 篇") if part]
+    lines.append("> " + " ｜ ".join(meta))
+    lines.append("")
+
+    for order, section in enumerate(sections, 1):
+        section_id = _clean(getattr(section, "section_id", ""))
+        title = _clean(getattr(section, "title", "")) or f"第 {order} 节"
+        lines.append(f"## {order}. {title}")
+        lines.append("")
+        points = _clean(getattr(section, "writing_points", ""))
+        if points:
+            lines.append(f"**写作要点**：{points}")
+            lines.append("")
+        if not by_section.get(section_id):
+            lines.append("_本节暂未配到文献，可提高每节目标数或调整检索词后重跑。_")
+            lines.append("")
+            continue
+        markers = "".join(f"[{_index_of(row, i)}]" for i, row in enumerate(by_section[section_id], 1))
+        lines.append(f"**建议引用**：{markers}")
+        lines.append("")
+        for position, row in enumerate(by_section[section_id], 1):
+            index = _index_of(row, position)
+            year = _clean(getattr(row, "year", "")) or "年份未标注"
+            role = _clean(getattr(row, "citation_role", ""))
+            usage = _clean(getattr(row, "citation_usage", ""))
+            title_text = _clean(getattr(row, "title", "")) or "未命名文献"
+            lines.append(f"- **[{index}]** {title_text}（{year}）" + (f" · `{role}`" if role else ""))
+            if usage:
+                lines.append(f"  - 本节可用论据：{usage}")
+            links = _links_line(row)
+            if links:
+                lines.append(f"  - 链接：{links}")
+        lines.append("")
+
+    lines.append("## 参考文献")
+    lines.append("")
+    lines.append(f"### {STYLE_LABELS.get(style, STYLE_LABELS['gbt7714'])}")
+    lines.append("")
+    lines.append(reference_list(rows, style) or "_（无）_")
+    lines.append("")
+    other = "apa" if style != "apa" else "gbt7714"
+    lines.append(f"### {STYLE_LABELS[other]}")
+    lines.append("")
+    lines.append(reference_list(rows, other) or "_（无）_")
+    lines.append("")
+
+    lines.append("## 逐篇真实链接")
+    lines.append("")
+    for position, row in enumerate(rows, 1):
+        index = _index_of(row, position)
+        title_text = _clean(getattr(row, "title", "")) or "未命名文献"
+        links = _links_line(row)
+        lines.append(f"- **[{index}]** {title_text}" + (f" — {links}" if links else " — 未找到公开链接"))
+    lines.append("")
+    lines.append("> 链接与元数据均由检索层按 internal_id 回填，模型未参与生成或改写。")
+    return "\n".join(lines)
+
+
+def outline_stats(rows: Sequence[Any]) -> Dict[str, Any]:
+    """给 UI 用的统计：总篇数、按节计数、有 PDF 的篇数。"""
+    by_section: Dict[str, int] = {}
+    pdf = 0
+    for row in rows:
+        sid = _clean(getattr(row, "section_id", "")) or "未分节"
+        by_section[sid] = by_section.get(sid, 0) + 1
+        if _clean(getattr(row, "oa_pdf_url", "")):
+            pdf += 1
+    return {"total": len(rows), "by_section": by_section, "pdf": pdf}

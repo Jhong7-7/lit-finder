@@ -17,6 +17,7 @@ import unicodedata
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 from urllib.parse import quote
 
@@ -1438,3 +1439,195 @@ async def fetch_paper_resources(
         else:
             out[pair[0]] = pair[1]
     return out
+
+
+# --------------------------------------------------------------------------- #
+# 主题 / 大纲驱动召回（v1.2）
+#
+# 策略：「快源分区打 + 慢源全局补」。
+# - 每个章节用自身英文短词打 OpenAlex（1~2 次/节），按 lit_preference 决定
+#   排序与被引/时间窗，保证经典综述与最新实证都能出得来；
+# - PubMed / S2 只在主题层级各发 1 次短词请求，注入全局共享池补漏；
+# - 总请求量 ≈ 节数 × 1~2 + 2，控制在 30~45 秒内可完成。
+# --------------------------------------------------------------------------- #
+RECENT_WINDOW_YEARS = 3
+
+
+def _section_queries(section: Any) -> List[str]:
+    """一节的检索词：主查询取前 3 个短词；短词 ≥4 时再补一次，最多 2 次请求。"""
+    keywords = [str(k).strip() for k in (getattr(section, "keywords", None) or []) if str(k).strip()]
+    title = str(getattr(section, "title", "") or "").strip()
+    if not keywords:
+        return [title] if title else []
+    queries = [" ".join(keywords[:3])]
+    if len(keywords) >= 4:
+        extra = " ".join(keywords[3:5]).strip()
+        if extra and extra != queries[0]:
+            queries.append(extra)
+    return queries
+
+
+def _outline_oa_params(
+    section: Any,
+    query: str,
+    filters: Optional[Dict[str, object]] = None,
+    per_page: int = 30,
+    today: Optional[date] = None,
+) -> Dict[str, Any]:
+    """按 lit_preference 拼 OpenAlex 参数（纯函数，便于单测）。"""
+    preference = str(getattr(section, "lit_preference", "balanced") or "balanced")
+    base = dict(filters or {})
+    parts = [text for text in [_oa_filter(base)] if text]
+
+    if preference == "recent_empirical":
+        anchor = today or date.today()
+        cutoff = anchor - timedelta(days=365 * RECENT_WINDOW_YEARS)
+        start = cutoff.year
+        if base.get("year_min"):
+            try:
+                start = max(start, int(base["year_min"]))
+            except (TypeError, ValueError):
+                pass
+        parts.append(f"from_publication_date:{start}-01-01")
+
+    # 高引经典综述按被引降序，其余一律按相关度（OpenAlex 默认按相关度，
+    # 但显式写出便于诊断面板核对真实请求参数）
+    sort = "cited_by_count:desc" if preference == "classic_review" else "relevance_score:desc"
+
+    params: Dict[str, Any] = {
+        "search": query,
+        "per-page": max(1, min(int(per_page), OA_MAX_PER_PAGE)),
+        "sort": sort,
+    }
+    merged = ",".join(parts)
+    if merged:
+        params["filter"] = merged
+    return params
+
+
+async def _oa_search(
+    client: httpx.AsyncClient,
+    oa: "OpenAlexRetriever",
+    params: Dict[str, Any],
+    *,
+    route: str,
+    label: str,
+    diag: Optional[Diagnostics] = None,
+) -> List[PaperCandidate]:
+    """OpenAlex 通用检索（分区召回用），参数由调用方完全决定。"""
+    data, rec = await oa._get(client, "/works", params, diag=diag, route=route, label=label)
+    out = [parse_openalex_work(w) for w in data.get("results", [])]
+    rec.returned = len(out)
+    return out
+
+
+async def retrieve_by_outline(
+    outline_plan: Any,
+    *,
+    email: str,
+    s2_key: str = "",
+    enable_s2: bool = True,
+    enable_pubmed: bool = True,
+    filters: Optional[Dict[str, object]] = None,
+    per_section_page: int = 30,
+    global_s2: int = 10,
+    global_pubmed: int = 20,
+    diag: Optional[Diagnostics] = None,
+) -> RetrievalBundle:
+    """按大纲分区召回：OpenAlex 每节 1~2 次，PubMed/S2 主题层级各 1 次。"""
+    base_filters = dict(filters or {})
+    sink = diag if diag is not None else Diagnostics(secrets=[s2_key])
+    sections = list(getattr(outline_plan, "sections", None) or [])
+    topic = str(getattr(outline_plan, "topic", "") or "").strip()
+    global_keywords = [str(k).strip() for k in (getattr(outline_plan, "global_pubmed_keywords", None) or []) if str(k).strip()]
+    raw_counts: Dict[str, int] = {}
+
+    if not sections:
+        sink.note("大纲章节为空：本次只做主题层级全局补漏召回。")
+
+    async with httpx.AsyncClient(follow_redirects=True, trust_env=True) as client:
+        oa = OpenAlexRetriever(email)
+        s2 = S2Retriever(s2_key)
+
+        async def one_section(section: Any) -> List[PaperCandidate]:
+            collected: List[PaperCandidate] = []
+            queries = _section_queries(section)
+            if not queries:
+                sink.note(f"章节 {getattr(section, 'section_id', '?')} 缺少检索词，已跳过 OpenAlex 分区召回。")
+                return collected
+            for index, query in enumerate(queries, 1):
+                params = _outline_oa_params(section, query, base_filters, per_section_page)
+                label = f"OpenAlex 分区 {getattr(section, 'section_id', '?')}·{str(getattr(section, 'title', ''))[:10]}"
+                if index > 1:
+                    label += "（补查）"
+                route = f"openalex_section_{getattr(section, 'section_id', '?')}_{index}"
+                try:
+                    got = await _oa_search(client, oa, params, route=route, label=label, diag=sink)
+                except Exception as exc:  # noqa: BLE001 - 单节失败不影响其它节
+                    logger.warning("[%s] 分区召回失败：%s: %s", route, type(exc).__name__, exc)
+                    got = []
+                collected.extend(got)
+                raw_counts[label] = len(got)
+            return collected
+
+        section_results = await asyncio.gather(
+            *(one_section(section) for section in sections), return_exceptions=True
+        )
+
+        pubmed_term = build_pubmed_term(global_keywords, topic)
+        s2_query = " ".join(global_keywords[:3]).strip() or topic
+
+        async def pubmed_call() -> List[PaperCandidate]:
+            if not enable_pubmed:
+                sink.skip("pubmed", "PubMed 全局补漏", "侧边栏已关闭该数据源")
+                return []
+            if not pubmed_term:
+                sink.skip("pubmed", "PubMed 全局补漏", "主题无可用英文核心词，已跳过（中文 term 命中极低）")
+                return []
+            sink.note(f"PubMed 全局补漏检索式：{pubmed_term}")
+            return await _safe(
+                "pubmed", PubMedRetriever(retmax=global_pubmed).search(client, pubmed_term, diag=sink)
+            )
+
+        async def s2_call() -> List[PaperCandidate]:
+            if not enable_s2:
+                sink.skip("s2_search", "Semantic Scholar 全局补漏", "侧边栏已关闭该数据源")
+                return []
+            if not s2_query:
+                sink.skip("s2_search", "Semantic Scholar 全局补漏", "未提供可用的主题关键词")
+                return []
+            return await _safe("s2_search", s2.search(client, s2_query, global_s2, diag=sink))
+
+        pm, s2_hits = await asyncio.gather(pubmed_call(), s2_call())
+        raw_counts["PubMed 全局补漏"] = len(pm) if enable_pubmed else 0
+        raw_counts["Semantic Scholar 全局补漏"] = len(s2_hits) if enable_s2 else 0
+
+    per_section: List[PaperCandidate] = []
+    for result in section_results:
+        if isinstance(result, BaseException):
+            logger.warning("[outline] 单节召回异常：%s: %s", type(result).__name__, result)
+            continue
+        per_section.extend(result)
+
+    all_raw = per_section + list(pm) + list(s2_hits)
+    candidates, dedup_stats = dedupe_and_filter(all_raw, base_filters)
+
+    failed = [r for r in sink.records if not r.ok and not r.skipped]
+    if failed:
+        sink.note(f"有 {len(failed)} 路接口失败，已降级使用其余数据源继续分区召回。")
+    sink.note(
+        f"分区召回完成：{len(sections)} 节 × 1~2 次 OpenAlex + PubMed/S2 各 1 次，"
+        f"原始 {len(all_raw)} 条 → 去重过滤后 {len(candidates)} 篇。"
+    )
+
+    return RetrievalBundle(
+        candidates=candidates,
+        raw_counts=raw_counts,
+        dedup_stats=dedup_stats,
+        seed=None,
+        seed_openalex_id=None,
+        abstract_samples=[],
+        diagnostics=sink.as_list(),
+        funnel=dedup_stats.get("funnel", []),
+        notes=sink.notes,
+    )

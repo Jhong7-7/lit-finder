@@ -8,7 +8,7 @@ PaperCandidate.to_llm_payload() 白名单，不含任何 URL / DOI 字段。
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Literal, Optional, Sequence
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -341,3 +341,209 @@ PERSPECTIVES: Dict[str, PerspectivePreset] = {
 
 def get_preset(key: str) -> PerspectivePreset:
     return PERSPECTIVES.get(key, PERSPECTIVES["general"])
+
+
+# --------------------------------------------------------------------------- #
+# 主题 / 大纲驱动配文献（v1.2）
+# --------------------------------------------------------------------------- #
+PAPER_TYPES: List[str] = ["学术综述", "实证研究论文", "开题报告", "行业/政策分析"]
+
+# 文献倾向：决定分区召回时 OpenAlex 的排序与时间窗
+LIT_PREFERENCES: Dict[str, str] = {
+    "classic_review": "高引经典综述（按被引降序）",
+    "recent_empirical": "近 3 年最新实证（按相关度）",
+    "method_data": "方法与数据支撑（按相关度）",
+    "balanced": "均衡（按相关度）",
+}
+
+CITATION_ROLES: List[str] = ["经典奠基", "权威综述", "最新实证", "方法/数据支撑", "争议/对比观点"]
+DEFAULT_CITATION_ROLE = "方法/数据支撑"
+
+
+class OutlineSection(BaseModel):
+    """论文大纲中的一节：自带检索词与虚拟锚点，用于分区召回与分区精排。"""
+
+    section_id: str = ""
+    title: str = ""
+    writing_points: str = ""
+    lit_preference: Literal["classic_review", "recent_empirical", "method_data", "balanced"] = "balanced"
+    keywords: List[str] = Field(default_factory=list)
+    hyde_anchor_text: str = ""
+    target_count: int = 5
+
+    @field_validator("section_id", "title", "writing_points", "hyde_anchor_text", mode="before")
+    @classmethod
+    def _text_or_empty(cls, value: Any) -> str:
+        return "" if value is None else str(value).strip()
+
+    @field_validator("lit_preference", mode="before")
+    @classmethod
+    def _normalise_pref(cls, value: Any) -> str:
+        text = "" if value is None else str(value).strip().lower()
+        return text if text in LIT_PREFERENCES else "balanced"
+
+    @field_validator("keywords", mode="before")
+    @classmethod
+    def _normalise_keywords(cls, value: Any) -> List[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, (list, tuple)):
+            return []
+        out: List[str] = []
+        for item in value:
+            text = str(item or "").strip()
+            if text and text not in out:
+                out.append(text)
+        return out[:6]
+
+    @field_validator("target_count", mode="before")
+    @classmethod
+    def _normalise_count(cls, value: Any) -> int:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return 5
+        try:
+            number = int(float(value))
+        except (TypeError, ValueError):
+            return 5
+        return max(1, min(15, number))
+
+
+class TopicOutlinePlan(BaseModel):
+    """主题/大纲驱动的配文献计划。分节模式 3~5 节，不分节模式仅 1 节。"""
+
+    topic: str = ""
+    paper_type: str = "学术综述"
+    split_by_outline: bool = True
+    sections: List[OutlineSection] = Field(default_factory=list)
+    global_pubmed_keywords: List[str] = Field(default_factory=list)
+
+    @field_validator("topic", mode="before")
+    @classmethod
+    def _topic_text(cls, value: Any) -> str:
+        return "" if value is None else str(value).strip()
+
+    @field_validator("paper_type", mode="before")
+    @classmethod
+    def _paper_type(cls, value: Any) -> str:
+        text = "" if value is None else str(value).strip()
+        return text or "学术综述"
+
+    @field_validator("split_by_outline", mode="before")
+    @classmethod
+    def _split_flag(cls, value: Any) -> bool:
+        if isinstance(value, bool):
+            return value
+        if value is None:
+            return True
+        return str(value).strip().lower() in {"true", "1", "yes", "是", "分节"}
+
+    @field_validator("sections", mode="before")
+    @classmethod
+    def _normalise_sections(cls, value: Any) -> List[Any]:
+        if value is None:
+            return []
+        if isinstance(value, dict):
+            value = [value]
+        if not isinstance(value, (list, tuple)):
+            return []
+        return list(value)[:8]
+
+    @field_validator("global_pubmed_keywords", mode="before")
+    @classmethod
+    def _normalise_global_keywords(cls, value: Any) -> List[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, (list, tuple)):
+            return []
+        out: List[str] = []
+        for item in value:
+            text = str(item or "").strip()
+            if text and text not in out:
+                out.append(text)
+        return out[:6]
+
+    def model_post_init(self, __context: Any) -> None:  # type: ignore[override]
+        """补齐 section_id 与分节数量：LLM 偶尔漏编号或只给 2 节。"""
+        seen: set = set()
+        for index, section in enumerate(self.sections, 1):
+            sid = section.section_id
+            if not sid or sid in seen:
+                sid = f"S{index}"
+            section.section_id = sid
+            seen.add(sid)
+            if not section.title:
+                section.title = f"第 {index} 节"
+        if not self.split_by_outline and self.sections:
+            self.sections = self.sections[:1]
+            self.sections[0].section_id = "S1"
+
+
+class SectionPaperEval(BaseModel):
+    """分区精排结果：这篇文献在该节里扮演什么角色、可以怎么用。"""
+
+    internal_id: str
+    section_id: str = ""
+    relevance_score: float = Field(default=0.0, ge=0.0, le=10.0)
+    citation_role: str = DEFAULT_CITATION_ROLE
+    citation_usage: str = ""
+
+    @field_validator("internal_id", "section_id", mode="before")
+    @classmethod
+    def _id_text(cls, value: Any) -> str:
+        return "" if value is None else str(value).strip()
+
+    @field_validator("relevance_score", mode="before")
+    @classmethod
+    def _score(cls, value: Any) -> float:
+        if value is None or (isinstance(value, str) and not str(value).strip()):
+            return 0.0
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+        return max(0.0, min(10.0, number))
+
+    @field_validator("citation_role", mode="before")
+    @classmethod
+    def _role(cls, value: Any) -> str:
+        text = "" if value is None else str(value).strip()
+        if text in CITATION_ROLES:
+            return text
+        # LLM 常自造同义词：按关键词就近归一到固定枚举，避免整批校验失败
+        alias = {
+            "经典": "经典奠基", "奠基": "经典奠基", "开创": "经典奠基", "foundational": "经典奠基",
+            "综述": "权威综述", "review": "权威综述",
+            "最新": "最新实证", "近期": "最新实证", "recent": "最新实证",
+            "方法": "方法/数据支撑", "数据": "方法/数据支撑", "method": "方法/数据支撑",
+            "争议": "争议/对比观点", "对比": "争议/对比观点", "相反": "争议/对比观点",
+        }
+        for token, target in alias.items():
+            if token and token in text.lower():
+                return target
+        return DEFAULT_CITATION_ROLE
+
+    @field_validator("citation_usage", mode="before")
+    @classmethod
+    def _usage(cls, value: Any) -> str:
+        return "" if value is None else str(value).strip()
+
+
+class SectionEvalBatch(BaseModel):
+    """单节精排的结构化信封。"""
+
+    evaluations: List[SectionPaperEval] = Field(default_factory=list)
+
+
+class SectionPaperRow(ResultRow):
+    """主题模式的结果行：在 ResultRow 之上附加章节、全局序号与引用角色。"""
+
+    section_id: str = ""
+    global_index: int = 0
+    citation_role: str = ""
+    citation_usage: str = ""
+    section_score: float = 0.0
+    cited_by_count: int = 0
