@@ -3,7 +3,8 @@
 
 覆盖：
 A. 精准查单篇：DOI/URL/PMID/标题归一化、相似度分档与告警、严格 0 LLM、本地优先、
-   批量超 5 条截断、结果行可进 M4 雷达（离线）、FastAPI `/search/lookup`（401/200/400）与 MCP `lookup_paper`
+   批量超 5 条截断、结果行可进 M4 雷达（离线）、FastAPI `/search/lookup`（401/200/400）与 MCP `lookup_paper`、
+   diagnostics 三种入参兼容（dict / Diagnostics / 缺省，热修复回归）
 B. 语义 Embedding 缓存：float32 BLOB 精度（<1e-5）、二次命中 0 远程请求、远程异常降级哈希
    且不污染 embedding_cache、空串/超长/含 URL 文本清洗截断、跨维度向量进 Rocchio 与 local_rag 不崩
 C. 安全防护：EMBEDDING_API_KEY 只走环境变量、engine_config.json 落盘 0 密钥、
@@ -153,6 +154,32 @@ check(f"批量上限 {LOOKUP_MAX_BATCH} 条截断并记诊断",
       and batch["diagnostics"]["truncated"] == 3, f"{batch['count']}/{batch['truncated']}")
 check("直查结果自动沉淀本地库", store.get_stats()["papers_count"] >= 4,
       str(store.get_stats()["papers_count"]))
+
+# 热修复回归（v1.6.1-hotfix）：diagnostics 契约统一 —— dict / Diagnostics / 不传三种入参均不抛 AttributeError
+dict_seed = {"warnings": [], "notes": ["外部注入诊断"]}
+r_dict = asyncio.run(lookup_paper_exact(f"doi:{LOCAL_DOI}", storage=store,
+                                        diagnostics=dict(dict_seed), enrich_pdf=False))
+check("直查兼容 dict diagnostics 且注入 notes 被保留",
+      isinstance(r_dict, dict) and r_dict["exact_hit"]
+      and any("外部注入诊断" in str(n) for n in r_dict["diagnostics"]["notes"]),
+      str(r_dict["diagnostics"]["notes"])[:80])
+r_batch_dict = asyncio.run(lookup_papers_batch(
+    ["Transmission of fluoroquinolones resistance among multidrug-resistant tuberculosis"],
+    storage=store, diagnostics={"warnings": []}, enrich_pdf=False))
+check("批量直查兼容 dict diagnostics（app.py 真实调用组合）不抛异常",
+      isinstance(r_batch_dict, dict) and r_batch_dict["count"] == 1
+      and "routes" in r_batch_dict["diagnostics"] and "notes" in r_batch_dict["diagnostics"],
+      str(r_batch_dict["diagnostics"])[:80])
+r_none = asyncio.run(lookup_paper_exact(f"doi:{LOCAL_DOI}", storage=store, enrich_pdf=False))
+check("直查不传 diagnostics 也能返回结构化诊断",
+      r_none["exact_hit"] and r_none["diagnostics"]["llm_calls"] == 0
+      and r_none["diagnostics"]["notes"], str(r_none["diagnostics"]["notes"])[:60])
+diag_inst = rv.Diagnostics()
+r_inst = asyncio.run(lookup_papers_batch([f"doi:{LOCAL_DOI}"], storage=store,
+                                         diagnostics=diag_inst, enrich_pdf=False))
+check("直查兼容 Diagnostics 实例（同一对象累计诊断）",
+      r_inst["count"] == 1 and len(diag_inst.notes) >= 1
+      and r_inst["diagnostics"]["notes"] == diag_inst.notes, str(diag_inst.notes)[:80])
 
 # 直查结果构造 ResultRow 后进 M4 雷达（离线），不抛异常
 low_cand = r_low["candidates"][0]

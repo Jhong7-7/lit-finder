@@ -20,7 +20,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from difflib import SequenceMatcher
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 from urllib.parse import quote
 
 import httpx
@@ -1840,16 +1840,31 @@ def _lookup_diag(diag: Diagnostics, extra: Optional[Dict[str, Any]] = None) -> D
     return payload
 
 
+def _ensure_diag(diagnostics: Optional[Union[Diagnostics, Dict[str, Any]]]) -> Diagnostics:
+    """统一 diagnostics 契约：Diagnostics 原样收下；dict / None 兼容转为 Diagnostics。
+
+    允许调用方（如 app.py）传 dict（含 notes / warnings 键）而不抛 AttributeError。
+    """
+    if diagnostics is None:
+        return Diagnostics()
+    if isinstance(diagnostics, Diagnostics):
+        return diagnostics
+    diag = Diagnostics()
+    for item in (diagnostics.get("notes") or []):
+        diag.note(str(item))
+    return diag
+
+
 async def lookup_paper_exact(query: str, storage: Any = None, limit: int = 5,
                              force_online: bool = False,
-                             diagnostics: Optional[Diagnostics] = None,
+                             diagnostics: Optional[Union[Diagnostics, Dict[str, Any]]] = None,
                              email: str = "", pubmed_enabled: bool = True,
                              enrich_pdf: bool = True) -> Dict[str, Any]:
     """单篇精准直查：本地命中即返回，否则并发查 OpenAlex / PubMed，按相似度门禁排序。"""
     from core.storage import make_paper_key
 
     limit = max(1, min(int(limit or 5), LOOKUP_MAX_LIMIT))
-    diag = diagnostics if diagnostics is not None else Diagnostics()
+    diag = _ensure_diag(diagnostics)
     if not diag.notes:
         diag.note("精准直查：纯规则 + 学术 API，0 次大模型调用")
     parsed = parse_lookup_query(query)
@@ -1910,12 +1925,12 @@ async def lookup_paper_exact(query: str, storage: Any = None, limit: int = 5,
 
 
 async def lookup_papers_batch(queries: Sequence[str], storage: Any = None, limit: int = 3,
-                              diagnostics: Optional[Diagnostics] = None,
+                              diagnostics: Optional[Union[Diagnostics, Dict[str, Any]]] = None,
                               email: str = "", pubmed_enabled: bool = True,
                               max_items: int = LOOKUP_MAX_BATCH,
                               enrich_pdf: bool = False) -> Dict[str, Any]:
     """批量直查：硬上限 5 条（超出截断并记诊断），逐条串行以免打爆上游。"""
-    diag = diagnostics if diagnostics is not None else Diagnostics()
+    diag = _ensure_diag(diagnostics)
     items = [str(q).strip() for q in (queries or []) if str(q or "").strip()]
     truncated = 0
     if len(items) > int(max_items):
