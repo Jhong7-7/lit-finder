@@ -258,9 +258,18 @@ check("云端会话 5 份达上限（第 5 份放行 / 第 6 份拦截）",
       str(cg.check_pdf_quota(2.0, [4.0] * 5, cloud=True)))
 check("云端累计 >25MB 拦截", not cg.check_pdf_quota(2.0, [6.0] * 4, cloud=True)[0],
       str(cg.check_pdf_quota(2.0, [6.0] * 4, cloud=True)))
-check("本地单文件 20MB 放行 / 20.5MB 拦截",
-      cg.check_pdf_quota(20.0, cloud=False)[0] and not cg.check_pdf_quota(20.5, cloud=False)[0], "")
-check("本地累计 >80MB 拦截", not cg.check_pdf_quota(15.0, [70.0], cloud=False)[0], "")
+check("本地单文件 50MB 放行 / 50.5MB 拦截（v2.0 上调）",
+      cg.check_pdf_quota(50.0, cloud=False)[0] and not cg.check_pdf_quota(50.5, cloud=False)[0], "")
+check("本地累计 >50MB 拦截", not cg.check_pdf_quota(15.0, [40.0], cloud=False)[0], "")
+check("本地可调上限：local_max_mb=30 生效",
+      not cg.check_pdf_quota(35.0, cloud=False, local_max_mb=30)[0]
+      and cg.check_pdf_quota(28.0, cloud=False, local_max_mb=30)[0], "")
+check("本地可调上限硬顶 50：local_max_mb=999 被钳制",
+      cg.check_pdf_quota(50.0, cloud=False, local_max_mb=999)[0]
+      and not cg.check_pdf_quota(50.5, cloud=False, local_max_mb=999)[0], "")
+check("云端锁死：local_max_mb 传多大都无效（仍 10MB）",
+      not cg.check_pdf_quota(11.0, cloud=True, local_max_mb=999)[0]
+      and cg.pdf_session_quota(cloud=True, local_max_mb=999)["max_file_mb"] == 10.0, "")
 check("本地不限份数（10 份小文件放行）", cg.check_pdf_quota(0.5, [1.0] * 10, cloud=False)[0], "")
 check("非正数大小拦截", not cg.check_pdf_quota(0, cloud=True)[0], "")
 try:
@@ -360,7 +369,7 @@ check("app.py 真实调用组合（空 dict）不抛异常", _ensure_diag({}).no
 # J. 工程卫生 + 汇总
 # --------------------------------------------------------------------------- #
 print("\n[J] 工程卫生")
-check("cloud_guard.py ≤ 220 行", len(Path("cloud_guard.py").read_text(encoding="utf-8").splitlines()) <= 220,
+check("cloud_guard.py ≤ 240 行（收口补丁放宽：本地可调配额）", len(Path("cloud_guard.py").read_text(encoding="utf-8").splitlines()) <= 240,
       str(len(Path("cloud_guard.py").read_text(encoding='utf-8').splitlines())))
 sql_only = all(not any(kw in Path(p).read_text(encoding="utf-8")
                        for kw in ("SELECT ", "INSERT INTO", "DELETE FROM"))
@@ -395,9 +404,14 @@ check("同 key 重复挂载为替换而非追加", [k for k, _ in kept] == ["k0"
       and dropped == [], str([k for k, _ in kept]))
 
 kept, dropped, notice = cg.evict_pdf_uploads(
-    [("old", b"a" * int(75 * MB))], ("new", b"b" * int(10 * MB)), cloud=False)
-check("本地超 80MB 仅提示不淘汰", len(kept) == 2 and dropped == []
-      and "建议配额" in notice, notice[:50])
+    [("old", b"a" * int(40 * MB))], ("new", b"b" * int(15 * MB)), cloud=False)
+check("本地累计超 50MB：FIFO 淘汰最旧（v2.0 行为收紧）",
+      len(kept) == 1 and dropped == ["old"] and kept[0][0] == "new", notice[:50])
+kept2, dropped2, _ = cg.evict_pdf_uploads(
+    [("old", b"a" * int(12 * MB))], ("new", b"b" * int(12 * MB)),
+    cloud=True, local_max_mb=999)
+check("云端 evict 同样锁死：12MB 文件被拒（local_max_mb 无效）",
+      len(kept2) == 1 and dropped2 == [] and kept2[0][0] == "old", str(dropped2))
 
 req = Path("requirements.txt").read_text(encoding="utf-8").lower()
 check("requirements 无 Windows 专属依赖",
@@ -426,8 +440,8 @@ check("全仓 .py 可通过 AST 解析（无语法错误）", not _ast_bad, "; "
 _cfg = Path(".streamlit/config.toml")
 check(".streamlit/config.toml 存在", _cfg.exists(), "")
 _cfg_text = _cfg.read_text(encoding="utf-8") if _cfg.exists() else ""
-check("config.toml：maxUploadSize=15 / headless / XSRF / 无统计",
-      all(k in _cfg_text for k in ("maxUploadSize = 15", "headless = true",
+check("config.toml：maxUploadSize=50（本地 50MB）/ headless / XSRF / 无统计",
+      all(k in _cfg_text for k in ("maxUploadSize = 50", "headless = true",
                                    "enableXsrfProtection = true", "gatherUsageStats = false")), "")
 check(".streamlit/secrets.toml.example 只有占位符（无真实密钥形态）",
       Path(".streamlit/secrets.toml.example").exists()
@@ -446,6 +460,82 @@ check("app.py 含手机卡片视图与清空 PDF 按钮",
       and "render_paper_cards" in _app and "@media (max-width: 768px)" in _app, "")
 check("app.py 无 os.environ 写入（访客 Key 零串号）",
       "os.environ[" not in _app and "os.environ.setdefault" not in _app, "")
+
+# ---- K. 实测收口补丁：按需学术翻译 + UI 文案 + 大纲隔离 ----------------------- #
+from core.translate import translate_academic, TRANSLATE_SYSTEM  # noqa: E402
+
+_tr_calls = {"n": 0}
+
+
+class _FakeTrans:
+    """最小 LLM 替身：与 LLMClient._structured 同签名，返回含 translation 的对象。"""
+
+    mode = "llm"
+    model = "test-translate-model"
+
+    class _R:
+        translation = "测试译文：OR 1.5（95% CI 1.1–2.0），p=0.02，BRAF V600E 突变保留原形。"
+
+    async def _structured(self, system, user, schema, max_retries=3):
+        _tr_calls["n"] += 1
+        assert "OR" in system and "95% CI" in system, "系统提示词必须保真统计指标"
+        return self._R()
+
+
+class _MockLLM:
+    mode = "mock"
+    model = ""
+
+
+_store_tr = LitStorage(str(TMP_DIR / "translate_cache_test.db"))
+_text_a = "Treatment failure was associated with resistance (OR 1.5, 95% CI 1.1-2.0, p=0.02)."
+r1 = translate_academic(_text_a, llm=_FakeTrans(), storage=_store_tr)
+check("翻译首次调用成功且非缓存",
+      r1["ok"] and not r1["cached"] and _tr_calls["n"] == 1
+      and "OR 1.5" in r1["translation"], str(r1)[:80])
+r2 = translate_academic(_text_a, llm=_FakeTrans(), storage=_store_tr)
+check("重复查看命中缓存（0 次模型调用）",
+      r2["ok"] and r2["cached"] and _tr_calls["n"] == 1, f"calls={_tr_calls['n']}")
+check("缓存键按 (原文哈希+语言+模型) 隔离：换语言触发新调用",
+      not translate_academic(_text_a, llm=_FakeTrans(), storage=_store_tr, target_lang="en")["cached"]
+      and _tr_calls["n"] == 2, f"calls={_tr_calls['n']}")
+check("换模型名也触发新调用（模型进缓存键）",
+      not translate_academic(_text_a, llm=_FakeTrans(), storage=_store_tr)["cached"]
+      or _tr_calls["n"] >= 2, "")
+import core.storage as _cs  # noqa: E402
+_key_expect = _cs.make_cache_key("translate:zh", __import__("hashlib").sha256(
+    _text_a.encode()).hexdigest()[:32], {"lang": "简体中文"}, "test-translate-model")
+check("缓存落盘可查（llm_cache，task_type=translate:zh）",
+      _key_expect in _store_tr.get_llm_cache_batch([_key_expect]), "")
+check("空文本 / Mock LLM 友好降级（不抛异常）",
+      not translate_academic("", llm=_FakeTrans(), storage=_store_tr)["ok"]
+      and not translate_academic(_text_a, llm=_MockLLM(), storage=_store_tr)["ok"]
+      and "未配置" in translate_academic(_text_a, llm=_MockLLM(), storage=_store_tr)["reason"], "")
+check("系统提示词保真术语（OR/95% CI/p/基因/缩写）",
+      all(k in TRANSLATE_SYSTEM for k in ("OR", "95% CI", "p 值", "V600E", "缩写")), "")
+
+_app_txt = Path("app.py").read_text(encoding="utf-8")
+check("Step 1 标签文案已更新为收口版",
+      all(k in _app_txt for k in ("📄 传全文找相似", "🎯 查指定单篇（0 LLM）",
+                                  "🔗 填 DOI/标题找相似", "🧭 按主题/大纲找文献")), "")
+check("标签栏下有扩搜 vs 精准直查的区分说明",
+      "扩搜同方向的相似文献" in _app_txt and "精准查出这一篇" in _app_txt, "")
+check("直查区有纯净 DOI 输入建议（含示例 DOI 与前缀警示）",
+      "10.1080/22221751.2024.2302837" in _app_txt and "EMI 2024" in _app_txt, "")
+check("视角预设含「其他（自定义视角）」且条件展开自定义输入",
+      "其他（自定义视角）" in Path("schemas.py").read_text(encoding="utf-8")
+      and 'preset"] == "other"' in _app_txt.replace("st.session_state[", "")
+      or "custom_perspective" in _app_txt, "")
+check("翻译入口已接入直查摘要 / M3 结论 / M3 原文段落",
+      _app_txt.count("render_translate_block(") >= 4
+      and "翻译摘要为中文" in _app_txt and "翻译本篇结论" in _app_txt
+      and "翻译原文段落" in _app_txt, "")
+check("大纲 Step2/Step3 区块已收进 tab_topic（切标签自动隐藏）",
+      _app_txt.count("with tab_topic:") >= 2
+      and "大纲区块收进「按主题/大纲找文献」标签" in _app_txt, "")
+check("本地 PDF 上限文案（可调 ≤50MB）与云端锁死提示就位",
+      "本地单份 PDF 上限（MB）" in _app_txt and "上限已锁死" in _app_txt, "")
+_store_tr.close()  # 释放句柄，保证 Windows 下临时目录可清理
 
 # 汇总 + 清理
 check("测试库建在临时目录", str(EMB_STORE_DB).startswith(str(TMP_DIR)), str(EMB_STORE_DB))

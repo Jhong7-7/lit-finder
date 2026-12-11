@@ -2,8 +2,8 @@
 
 红线：① 访客 BYOK Key 只在 RuntimeAuth 中流转，绝不写 os.environ / engine_config.json /
 SQLite / 全局单例；② 云端未过 OWNER_PASSCODE 绝不读部署方 Key（hmac.compare_digest，
-连错 5 次锁 30 秒）；③ 访客 api_base 仅放行公网 https；④ PDF 配额：云端单文件 10MB、
-会话 5 份且 <=25MB，本地单文件 20MB、<=80MB。
+连错 5 次锁 30 秒）；③ 访客 api_base 仅放行公网 https；④ PDF 配额：云端锁死单文件 10MB、
+会话 5 份且 <=25MB（任何参数不可突破），本地单文件/累计最高 50MB（单文件可调、硬顶 50）。
 """
 from __future__ import annotations
 
@@ -17,25 +17,35 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
-PDF_MAX_MB_CLOUD, PDF_MAX_MB_LOCAL = 10, 20
+PDF_MAX_MB_CLOUD, PDF_MAX_MB_LOCAL = 10, 50
 PDF_SESSION_MAX_FILES_CLOUD = 5
-PDF_SESSION_MAX_TOTAL_MB_CLOUD, PDF_SESSION_MAX_TOTAL_MB_LOCAL = 25.0, 80.0
+PDF_SESSION_MAX_TOTAL_MB_CLOUD, PDF_SESSION_MAX_TOTAL_MB_LOCAL = 25.0, 50.0
+PDF_LOCAL_MAX_MB_LIMIT = 50  # 本地单文件上限的硬顶：任何调节通道不得超过此值
 
 
-def pdf_session_quota(cloud: Optional[bool] = None) -> Dict[str, float]:
-    """当前模式的 PDF 配额：单文件上限 MB / 会话文件数上限 / 会话累计 MB 上限。"""
+def pdf_session_quota(cloud: Optional[bool] = None,
+                      local_max_mb: Optional[float] = None) -> Dict[str, float]:
+    """当前模式的 PDF 配额：单文件上限 MB / 会话文件数上限 / 会话累计 MB 上限。
+
+    云端模式强制锁死保守上限：local_max_mb 等任何外部参数一律忽略，不可被
+    客户端输入、会话状态或调参参数突破；仅本地模式允许在 [1, PDF_LOCAL_MAX_MB_LIMIT]
+    内调节单文件上限（None = 默认 50MB）。
+    """
     if cloud is None:
         cloud = is_cloud_mode()
     if cloud:
         return {"max_file_mb": float(PDF_MAX_MB_CLOUD), "max_files": float(PDF_SESSION_MAX_FILES_CLOUD),
                 "max_total_mb": PDF_SESSION_MAX_TOTAL_MB_CLOUD}
-    return {"max_file_mb": float(PDF_MAX_MB_LOCAL), "max_files": 1e9, "max_total_mb": PDF_SESSION_MAX_TOTAL_MB_LOCAL}
+    file_mb = float(PDF_MAX_MB_LOCAL) if local_max_mb is None \
+        else min(max(float(local_max_mb or 0), 1.0), float(PDF_LOCAL_MAX_MB_LIMIT))
+    return {"max_file_mb": file_mb, "max_files": 1e9, "max_total_mb": PDF_SESSION_MAX_TOTAL_MB_LOCAL}
 
 
 def check_pdf_quota(new_size_mb: float, existing_sizes_mb: Sequence[float] = (),
-                    cloud: Optional[bool] = None) -> Tuple[bool, str]:
+                    cloud: Optional[bool] = None,
+                    local_max_mb: Optional[float] = None) -> Tuple[bool, str]:
     """校验「再挂载一份 PDF」是否越配额；返回 (ok, 人话原因)。"""
-    q = pdf_session_quota(cloud)
+    q = pdf_session_quota(cloud, local_max_mb)
     size = float(new_size_mb or 0)
     if size <= 0:
         return False, "PDF 大小非法（0 或未知）"
@@ -51,25 +61,23 @@ def check_pdf_quota(new_size_mb: float, existing_sizes_mb: Sequence[float] = (),
 
 
 def evict_pdf_uploads(existing: Sequence[Tuple[str, bytes]], new: Tuple[str, bytes],
-                      cloud: Optional[bool] = None) -> Tuple[List[Tuple[str, bytes]], List[str], str]:
+                      cloud: Optional[bool] = None,
+                      local_max_mb: Optional[float] = None) -> Tuple[List[Tuple[str, bytes]], List[str], str]:
     """PDF 会话配额决策（纯函数）：返回 (保留列表, 淘汰 key 列表, 人话提示)。
 
-    单文件超限直接拒绝（new 不入列）；总量/份数越限按 FIFO 淘汰最旧直到放下新文件；
-    同 key 重复挂载视为替换；本地模式总量越限仅提示不淘汰。
+    单文件超限直接拒绝（new 不入列）；总量/份数越限按 FIFO 淘汰最旧直到放下新文件
+    （本地与云端一致严格执行）；同 key 重复挂载视为替换。
     """
-    q = pdf_session_quota(cloud)
+    q = pdf_session_quota(cloud, local_max_mb)
     kept = [it for it in (existing or ()) if isinstance(it, tuple) and len(it) == 2]
     new_key, new_bytes = new
     kept = [(k, b) for k, b in kept if k != new_key]  # 同 key 重复挂载 = 替换
     new_mb = len(new_bytes or b"") / (1024 * 1024)
     if new_mb > q["max_file_mb"]:
         return kept, [], f"❌ 单份 PDF 超过 {q['max_file_mb']:.0f}MB 上限（当前 {new_mb:.1f}MB），未挂载"
-    ok, _ = check_pdf_quota(new_mb, [len(b) / (1024 * 1024) for _, b in kept], cloud)
-    if not ok and q["max_files"] >= 1e9:  # 本地总量越配额：仅提示不淘汰
-        kept.append((new_key, new_bytes))
-        return kept, [], f"⚠️ 本地会话累计 PDF 已超过 {q['max_total_mb']:.0f}MB 建议配额（仍已挂载）"
     dropped: List[str] = []
-    while kept and not check_pdf_quota(new_mb, [len(b) / (1024 * 1024) for _, b in kept], cloud)[0]:
+    while kept and not check_pdf_quota(new_mb, [len(b) / (1024 * 1024) for _, b in kept],
+                                       cloud, local_max_mb)[0]:
         dropped.append(kept.pop(0)[0])
     kept.append((new_key, new_bytes))
     notice = (f"为控制内存占用，已按 FIFO 自动淘汰最早上传的 {len(dropped)} 份 PDF："

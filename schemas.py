@@ -336,6 +336,21 @@ PERSPECTIVES: Dict[str, PerspectivePreset] = {
             "局限性",
         ],
     ),
+    "other": PerspectivePreset(
+        key="other",
+        name="其他（自定义视角）",
+        description="勾选后展开自定义特征输入框：用自己的话描述关注视角，"
+                    "会并入检索需求并辅助抽取列设计；非「其他」场景保持界面简洁。",
+        extraction_columns=[
+            "研究方法",
+            "研究对象/材料",
+            "样本量",
+            "数据来源",
+            "关键指标",
+            "主要结论",
+            "局限性",
+        ],
+    ),
 }
 
 

@@ -2,8 +2,9 @@
 # 云端（Streamlit Community Cloud 等）与本地通用；含安全加固项。
 
 [server]
-# 上传文件上限（MB）：云端 1GB 内存约束下收紧（app.py 内另有 PDF 会话配额 10MB/25MB 硬限）
-maxUploadSize = 15
+# 上传文件上限（MB）：本地支持最高 50MB 单份 PDF；云端安全上限由 app.py 内
+# cloud_guard 配额锁死（10MB/25MB），客户端无法突破
+maxUploadSize = 50
 headless = true
 # 防 CSRF 攻击（Streamlit 内建 XSRF 令牌校验）
 enableXsrfProtection = true
