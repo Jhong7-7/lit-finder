@@ -58,6 +58,15 @@ from cloud_guard import (  # noqa: E402  v2.0：云端双模式鉴权与配额�
 )
 from core import analyzer as academic  # noqa: E402  模块级引用：便于单测替换雷达/体检入口
 from core.translate import translate_academic  # noqa: E402  v2.0：按需学术翻译（缓存复用）
+from core.glossary import render_glossary_sheet, term_popover  # noqa: E402  v2.1：可点术语释义
+from core.ui_theme import (  # noqa: E402  v2.1：星辉纸感主题 + 吉祥物安全加载
+    AI_MARK,
+    brand_identity_card,
+    get_mascot_asset,
+    inject_theme_css,
+    meta_pills_html,
+    render_mascot,
+)
 from parser import ParsedDocument, parse_document  # noqa: E402
 from report import (  # noqa: E402
     NO_LINK_TIP,
@@ -101,7 +110,14 @@ from schemas import (  # noqa: E402
     with_direction_column,
 )
 
-st.set_page_config(page_title="lit-finder · 以文找文", page_icon="📚", layout="wide")
+_favicon_path = get_mascot_asset("favicon")  # v2.1：favicon 缺失时回退 Emoji 图标
+st.set_page_config(
+    page_title="lit-finder · 以文找文",
+    page_icon=str(_favicon_path) if _favicon_path else "📚",
+    layout="wide",
+)
+# 星辉纸感主题 CSS（v2.1）：浅色纸感默认，暗色模式自动切换和谐色板
+st.markdown(inject_theme_css(), unsafe_allow_html=True)
 
 # 配置中心落盘位置（非敏感运行配置；已在 .gitignore 排除）
 CONFIG_FILE = BASE / "engine_config.json"
@@ -345,7 +361,7 @@ def render_paper_cards(rows_shown: List[Any], display_columns: List[str], key_pr
         iid = str(row.internal_id)
         with st.container(border=True):
             st.markdown(f"**{idx}. {row.title}**")
-            st.caption(_card_meta(row))
+            st.markdown(meta_pills_html(row), unsafe_allow_html=True)  # v2.1：胶囊徽章行
             ext: Dict[str, str] = dict(getattr(row, "extracted", {}) or {})
             items = [
                 (col, str(val)) for col, val in ext.items()
@@ -554,7 +570,12 @@ def render_snowball_block(rows: List[Any], selected_ids: Optional[set], key_pref
     """Step 3 的零成本滚雪球操作区：结果存 session_state，不随页面交互丢失。"""
     st.markdown("---")
     st.subheader("🕸️ 零成本引文滚雪球")
-    st.caption("纯算法 + OpenAlex 免费接口：后向捞共被引经典，前向追最新施引。全链路 0 次大模型调用。")
+    sb1, sb2 = st.columns([1, 4])
+    with sb1:
+        render_mascot("search", 110)
+    with sb2:
+        st.caption("纯算法 + OpenAlex 免费接口：后向捞共被引经典，前向追最新施引。全链路 0 次大模型调用。")
+        term_popover("snowball", "❓ 引文滚雪球 / 共被引")
     picked = [r for r in rows if getattr(r, "internal_id", "") in (selected_ids or set())]
     auto_pick = not picked
     seeds_source = list(rows)[:5] if auto_pick else picked[:10]
@@ -622,10 +643,15 @@ def render_deep_extract_block(rows: List[Any], selected_ids: Optional[set], key_
     """M3：全文深度抽表 + 句级溯源。本地解析/路由 0 LLM，仅最后一跳按需抽表。"""
     st.markdown("---")
     st.subheader("🔬 全文深度抽表与句级溯源")
-    st.caption(
-        "PDF 解析、表格还原与证据路由全部在本地完成（0 次模型调用）；只有最后一步抽表按需调用 1 次，"
-        "且每条结论都附带可回查 SQLite 原文的坐标（如 p4#2 / T1）。"
-    )
+    de1, de2 = st.columns([1, 4])
+    with de1:
+        render_mascot("reading", 110)
+    with de2:
+        st.caption(
+            "PDF 解析、表格还原与证据路由全部在本地完成（0 次模型调用）；只有最后一步抽表按需调用 1 次，"
+            "且每条结论都附带可回查 SQLite 原文的坐标（如 p4#2 / T1）。"
+        )
+        term_popover("provenance", "❓ 句级溯源")
     picked = [r for r in rows if getattr(r, "internal_id", "") in (selected_ids or set())]
     auto_pick = not picked
     target_rows = (list(rows)[:5] if auto_pick else picked)[:5]
@@ -808,9 +834,14 @@ def _ref_labels(papers: Dict[int, Dict[str, Any]], nums: List[int]) -> str:
 def render_conflict_radar_block(rows: List[Any], selected_ids: Optional[set], key_prefix: str) -> None:
     """M4 功能 A：共识/冲突雷达。证据压缩与编号回填全在本地，仅 1 次合并模型调用。"""
     st.markdown("---")
-    st.subheader("⚖️ 学术共识与冲突雷达")
-    st.caption("每篇只送 ≤150 词核心结论，合并为 1 次模型分析；模型只给局部编号，"
-               "标题 / 年份 / DOI 由代码回填，越界编号（如 [99]）直接过滤，同输入二次 0 Token。")
+    st.subheader(f"{AI_MARK} ⚖️ 学术共识与冲突雷达")
+    cr1, cr2 = st.columns([1, 4])
+    with cr1:
+        render_mascot("idea", 110)
+    with cr2:
+        st.caption("每篇只送 ≤150 词核心结论，合并为 1 次模型分析；模型只给局部编号，"
+                   "标题 / 年份 / DOI 由代码回填，越界编号（如 [99]）直接过滤，同输入二次 0 Token。")
+        term_popover("radar", "❓ 共识 / 冲突雷达")
     picked = [r for r in rows if getattr(r, "internal_id", "") in (selected_ids or set())]
     auto_pick = not picked
     targets = (picked or list(rows))[:8]
@@ -862,6 +893,12 @@ def render_conflict_radar_block(rows: List[Any], selected_ids: Optional[set], ke
     papers = {int(p["ref"]): p for p in result.get("papers") or [] if p.get("ref")}
     if result.get("consensus_points"):
         st.markdown("**学界共识**")
+        st.markdown(
+            '<span class="lf-legend-dot lf-dot-green"></span>共识（结论一致）　'
+            '<span class="lf-legend-dot lf-dot-amber"></span>异质性警示（样本/口径分歧，小样本强结论自动降级）　'
+            '<span class="lf-legend-dot lf-dot-pink"></span>冲突（结论相左）',
+            unsafe_allow_html=True,
+        )
         st.dataframe(pd.DataFrame([
             {"共识结论": point["claim"], "证据强度": point["strength"],
              "异质性警示": point.get("heterogeneity_note") or "研究口径基本一致",
@@ -935,6 +972,11 @@ def render_factcheck_block(rows: List[Any], selected_ids: Optional[set], key_pre
             return
         stats_out = report.get("stats") or {}
         diag_fc = report.get("diagnostics") or {}
+        fc1, fc2 = st.columns([1, 5])
+        with fc1:
+            render_mascot("done", 72)
+        with fc2:
+            st.caption("🩺 体检完成：以下按草稿中的论断逐条给出判定；「未核验」结论请回原文确认后再引用。")
         cols = st.columns(5)
         for column, (label, key) in zip(cols, (("论断", "claims"), ("完全支持", "完全支持"),
                                               ("过度推断", "部分支持/过度推断"),
@@ -984,6 +1026,9 @@ def render_translate_block(text: str, key: str, label: str = "🌐 翻译为中�
     clean = str(text or "").strip()
     if not clean:
         return
+    label = str(label).strip()
+    if not label.startswith(AI_MARK):  # v2.1：全站 AI 微标识统一前缀
+        label = f"{AI_MARK} {label}"
     if not st.button(label, key=f"btn_tr_{key}", width="stretch"):
         return
     if not llm_gate("按需学术翻译"):
@@ -991,8 +1036,13 @@ def render_translate_block(text: str, key: str, label: str = "🌐 翻译为中�
     with st.spinner("翻译中…（重复查看命中缓存，0 次模型调用）"):
         res = translate_academic(clean, llm=make_llm(cfg), storage=storage)
     if res.get("ok"):
-        st.markdown("**🇨🇳 中文译文（术语/统计指标保留原文）**")
-        st.write(str(res.get("translation") or ""))
+        st.markdown(f"**{AI_MARK} 中文译文（术语/统计指标保留原文）**")
+        _safe_html = (
+            str(res.get("translation") or "")
+            .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace("\n", "<br>")
+        )
+        st.markdown(f'<div class="lf-translate-box">{_safe_html}</div>', unsafe_allow_html=True)
         with st.expander("🇬🇧 查看原文对照", expanded=False):
             st.write(clean)
         st.caption("✅ 缓存命中，本次 0 次模型调用" if res.get("cached")
@@ -1003,6 +1053,7 @@ def render_translate_block(text: str, key: str, label: str = "🌐 翻译为中�
 
 def render_lookup_tab() -> None:
     """v1.6.1：精准查单篇。DOI / PMID / 标题直查，全程 0 次大模型调用。"""
+    term_popover("lookup", "❓ 0-LLM 精准直查是什么")
     st.caption(
         "输入 DOI、`https://doi.org/...` 链接、PMID（`PMID:12345678` 或纯数字）或论文标题，"
         "一行一条（最多 5 条）。本地库命中直接返回；未命中并发查 OpenAlex + PubMed，"
@@ -1050,7 +1101,13 @@ def render_lookup_tab() -> None:
     for query_result in report_lk.get("queries") or []:
         st.markdown(f"#### 查询：`{str(query_result.get('query'))[:80]}`")
         if not query_result.get("exact_hit"):
-            st.warning(str(query_result.get("message") or "未找到完全匹配文献，请核对候选。"))
+            lk_m1, lk_m2 = st.columns([1, 5])
+            with lk_m1:
+                render_mascot("empty", 96)
+            with lk_m2:
+                st.warning(str(query_result.get("message") or "未找到完全匹配文献，请核对候选。"))
+                st.caption("排查建议：直接粘贴纯净 DOI（如 `10.1038/nature12373`）或完整论文标题，"
+                           "去掉「EMI 2024：」等前缀编号再试一次。")
         for num, cand in enumerate(query_result.get("candidates") or [], 1):
             score = float(cand.get("match_score") or 0)
             badge = "🟢" if str(cand.get("match_label")) == "精确匹配" else (
@@ -1325,14 +1382,19 @@ columns: List[str] = [line.strip() for line in str(st.session_state["cols_area"]
 # 侧边栏
 # --------------------------------------------------------------------------- #
 with st.sidebar:
-    st.title("📚 lit-finder")
-    st.caption("以文找文 · 方法/数据精准抽表")
-
-    # ---- v2.0：云端模式身份徽章与鉴权折叠区 ---- #
+    # ---- v2.1：紧凑品牌身份卡（头像 + 标题 + 一句话定位 + 运行模式胶囊） ---- #
     if CLOUD_MODE:
         _ROLE_BADGE = {"owner": "🔑 站长模式", "guest_byok": "👤 访客自备 Key",
-                       "guest_free": "🆓 免费直查模式"}
-        st.markdown(f"**身份：{_ROLE_BADGE.get(auth.role, auth.role)}**")
+                       "guest_free": "🆓 云端访客"}
+        _mode_pill = _ROLE_BADGE.get(auth.role, auth.role)
+    elif cfg["llm_key"]:
+        _mode_pill = "🏠 本地全功能"
+    else:
+        _mode_pill = "🧪 本地 · 离线评估"
+    brand_identity_card(_mode_pill)
+
+    # ---- v2.0：云端模式鉴权折叠区（身份胶囊已并入品牌卡） ---- #
+    if CLOUD_MODE:
         if auth.role == "guest_free":
             st.caption("0-LLM 功能可用：精准查单篇 / 引文滚雪球 / 本地库检索。")
         if auth.notes:
@@ -1390,23 +1452,44 @@ with st.sidebar:
 
     st.markdown("---")
     st.subheader("数据源")
-    st.checkbox("OpenAlex（主力，必开）", value=True, disabled=True)
+    # v2.1：每个数据源/关键参数旁配可点击术语释义触发器（点击弹出，触控可用）
+    oa_r1, oa_r2 = st.columns([4, 1])
+    with oa_r1:
+        st.checkbox("OpenAlex（主力，必开）", value=True, disabled=True)
+    with oa_r2:
+        term_popover("openalex", "❓")
     # 控件全部以 EngineConfig 为单一数据源：先播种，再由控件值回写配置
-    seed_widget("cfg_s2", bool(ec.enable_s2))
-    use_s2 = st.checkbox("Semantic Scholar 相似推荐", key="cfg_s2")
-    seed_widget("cfg_pubmed", bool(ec.enable_pubmed))
-    use_pubmed = st.checkbox("PubMed 补充召回", key="cfg_pubmed")
-    seed_widget("cfg_top_n", int(ec.top_n))
-    top_n = st.slider("精排上限 Top N", 5, 50, key="cfg_top_n", help="进入结构化表格的文献条数（安全范围 5~50）")
-    seed_widget("cfg_per_page", int(ec.openalex_per_page))
-    per_page = st.number_input(
-        "OpenAlex 单页条数",
-        min_value=10,
-        max_value=100,
-        step=10,
-        key="cfg_per_page",
-        help="单次请求 per-page；总数上限不变，必要时自动翻页。",
-    )
+    s2_r1, s2_r2 = st.columns([4, 1])
+    with s2_r1:
+        seed_widget("cfg_s2", bool(ec.enable_s2))
+        use_s2 = st.checkbox("Semantic Scholar 相似推荐", key="cfg_s2")
+    with s2_r2:
+        term_popover("s2", "❓")
+    pm_r1, pm_r2 = st.columns([4, 1])
+    with pm_r1:
+        seed_widget("cfg_pubmed", bool(ec.enable_pubmed))
+        use_pubmed = st.checkbox("PubMed 补充召回", key="cfg_pubmed")
+    with pm_r2:
+        term_popover("pubmed", "❓")
+    tn_r1, tn_r2 = st.columns([4, 1])
+    with tn_r1:
+        seed_widget("cfg_top_n", int(ec.top_n))
+        top_n = st.slider("精排上限 Top N", 5, 50, key="cfg_top_n", help="进入结构化表格的文献条数（安全范围 5~50）")
+    with tn_r2:
+        term_popover("top_n", "❓")
+    pg_r1, pg_r2 = st.columns([4, 1])
+    with pg_r1:
+        seed_widget("cfg_per_page", int(ec.openalex_per_page))
+        per_page = st.number_input(
+            "OpenAlex 单页条数",
+            min_value=10,
+            max_value=100,
+            step=10,
+            key="cfg_per_page",
+            help="单次请求 per-page；总数上限不变，必要时自动翻页。",
+        )
+    with pg_r2:
+        term_popover("per_page", "❓")
 
     # 控件 -> 配置回写（单向同步，保证配置始终等于界面实际生效值）
     ec.enable_s2 = bool(use_s2)
@@ -1419,7 +1502,7 @@ with st.sidebar:
     st.caption("生效配置：" + ec.summary_line())
 
     st.markdown("---")
-    st.subheader("🤖 AI 调参")
+    st.subheader(f"{AI_MARK} AI 调参")
     st.caption(
         "用一句话改配置：精排上限、每节篇数、数据源开关、年份/语言、抽取列增删。"
         "改完点「应用」，改动摘要与钳位提示会显示在下方。"
@@ -1490,6 +1573,7 @@ with st.sidebar:
         )
     else:
         st.success(f"Embedding：{cfg['emb_model']} @ {cfg['emb_base']}")
+    term_popover("embedding", "❓ 语义 Embedding")
 
     st.markdown("---")
     with st.expander("📚 本地文献库（SQLite）", expanded=False):
@@ -1547,6 +1631,9 @@ with st.sidebar:
                 except Exception as exc:  # noqa: BLE001
                     st.warning(f"清理失败：{type(exc).__name__}")
 
+    # v2.1：术语速查表集中入口（新手随时翻看全部词条）
+    render_glossary_sheet()
+
     if st.button("重置会话"):
         for key in list(st.session_state.keys()):
             del st.session_state[key]
@@ -1598,7 +1685,15 @@ with tab_file:
         if st.session_state.get("parsed_src") == "upload":
             st.session_state["parsed"] = None
             st.session_state["parsed_src"] = None
-        st.caption("不传文件也行：切到右侧标签页直接填 DOI / 标题。")
+        hm1, hm2 = st.columns([1, 3])
+        with hm1:
+            render_mascot("hero", 140)
+        with hm2:
+            st.markdown("**🎓 你好，我是 lit 学士猫！**")
+            st.caption(
+                "上传一篇样本文献（PDF / txt / md），我来帮你扩搜同方向的可借鉴文献；"
+                "不传文件也行——切到右侧标签页直接填 DOI / 标题。"
+            )
     else:
         _up_bytes = upload.getvalue()
         _is_pdf = str(upload.name or "").lower().endswith(".pdf")
@@ -1971,10 +2066,14 @@ if (
     bundle = st.session_state["bundle"]
     counts = st.session_state["last_counts"]
     diag: Dict[str, Any] = st.session_state.get("diag") or {}
-    st.caption(
-        "召回：" + " · ".join(f"{k} {v}" for k, v in counts.items())
-        + f" ｜ 去重后候选池 {len(bundle.candidates)} 篇"
-    )
+    s3c1, s3c2 = st.columns([1, 7])
+    with s3c1:
+        render_mascot("done", 84)
+    with s3c2:
+        st.caption(
+            "召回：" + " · ".join(f"{k} {v}" for k, v in counts.items())
+            + f" ｜ 去重后候选池 {len(bundle.candidates)} 篇"
+        )
 
     rows = st.session_state["rows"]
     # P5：明确告知「池子多大、评估了多少」，避免把 Top N 当成总召回量
@@ -1994,10 +2093,16 @@ if (
 
     if not rows:
         render_diagnosis(diag, expand=True)
-        st.info(
-            "没有可展示的条目，因此跳过了结果表渲染。"
-            "上方的诊断详情里有每一步的损耗，能直接看出是接口 0 返回还是硬过滤筛空。"
-        )
+        ne1, ne2 = st.columns([1, 5])
+        with ne1:
+            render_mascot("empty", 110)
+        with ne2:
+            st.info(
+                "没有可展示的条目，因此跳过了结果表渲染。"
+                "上方的诊断详情里有每一步的损耗，能直接看出是接口 0 返回还是硬过滤筛空。"
+            )
+            st.caption("🔍 温和排查建议：放宽年份 / 语言硬过滤、去掉「必须有摘要」，"
+                       "或调高「OpenAlex 单页条数」后再点「② 召回并精排」重试。")
     elif diag.get("severity") in ("error", "warning"):
         render_diagnosis(diag, expand=True)
 
@@ -2125,7 +2230,7 @@ if (
 
             c1, c2 = st.columns([1, 3])
             with c1:
-                if st.button("应用 👍/👎 纠偏重排", key="btn_rerank"):
+                if st.button(f"{AI_MARK} 语义精排 · 应用 👍/👎 纠偏重排", key="btn_rerank"):
                     pos = [i for i, v in new_fb.items() if v == "up"]
                     neg = [i for i, v in new_fb.items() if v == "down"]
                     if not pos and not neg:
@@ -2355,6 +2460,48 @@ with tab_topic:  # v2.0：大纲区块收进「按主题/大纲找文献」标�
                         height=110,
                         help="各节用它做 Embedding 粗排，保证「同方向、不同领域」的文献也能被捞出来。",
                     )
+                    # ---- ✦ 单节重生成：按最新写作要点重出检索词与锚点（只动本节两字段）---- #
+                    points_now = str(st.session_state.get(f"os_points_{sid}", "") or "")
+                    points_base = str(item.get("writing_points") or "")
+                    if points_base and points_now != points_base and str(item.get("keywords") or "").strip():
+                        st.caption("✏️ 检测到写作要点已修改：点击下方按钮可按最新要点重生成检索词与锚点。")
+                    if st.button(
+                        "✦ 按要点重生成关键词与锚点",
+                        key=f"os_regen_{sid}",
+                        help="仅更新本节检索词与锚点摘要；相同要点命中缓存，0 次模型调用。",
+                    ):
+                        if llm_gate("✦ 大纲单节重生成"):
+                            with st.spinner("✦ 按最新写作要点重生成检索词与锚点…"):
+                                res = rk.regenerate_section_queries_and_anchor(
+                                    topic=str(outline_plan.topic),
+                                    section_title=str(
+                                        st.session_state.get(f"os_title_{sid}", "") or item["title"]
+                                    ),
+                                    writing_points=points_now or points_base,
+                                    lit_preference=str(
+                                        st.session_state.get(f"os_pref_{sid}", item["lit_preference"])
+                                    ),
+                                    llm=make_llm(cfg),
+                                    storage=storage,
+                                )
+                            if res.get("ok"):
+                                # 只更新本节的 keywords / anchor / 要点基线，绝不触碰其他分节
+                                for d in st.session_state["outline_draft"]:
+                                    if str(d["section_id"]) == sid:
+                                        d["keywords"] = ", ".join(res.get("keywords") or [])
+                                        d["hyde_anchor_text"] = str(res.get("anchor") or "")
+                                        d["writing_points"] = points_now or points_base
+                                        break
+                                # 弹出旧控件值：rerun 后由 seed_widget 重新播种，避免 widget key 冲突
+                                st.session_state.pop(f"os_kw_{sid}", None)
+                                st.session_state.pop(f"os_hyde_{sid}", None)
+                                st.success(
+                                    "✦ 本节检索词与锚点已按最新要点重生成"
+                                    + ("（缓存命中，0 模型调用）" if res.get("cached") else "。")
+                                )
+                                st.rerun()
+                            else:
+                                st.warning(str(res.get("reason") or "重生成失败，请稍后重试。"))
                     if st.button("🗑 删除本节", key=f"os_del_{sid}"):
                         st.session_state["outline_draft"] = [
                             d for d in draft if str(d["section_id"]) != sid

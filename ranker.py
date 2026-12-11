@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import re
@@ -1646,6 +1647,122 @@ async def generate_topic_outline(
         logger.warning("[outline] LLM 生成大纲失败（%s）：%s", err.kind, err)
         return _deterministic_outline(topic, paper_type, split_by_outline, target_per_section)
     return _normalise_outline(plan, topic, paper_type, split_by_outline, target_per_section)
+
+
+# ---- v2.1 追加：单节「按最新写作要点」重生成检索关键词与锚点摘要 ---------- #
+
+SECTION_REGEN_SYSTEM = (
+    "你是学术检索策略师。用户已定稿某一节的写作要点，请只为这一节重新规划检索策略。\n"
+    "硬性规则：\n"
+    "1. keywords 必须是英文短词（2~3 个单词一组，不要整句），2~3 组，与写作要点强相关；\n"
+    "2. hyde_anchor_text 必须是 80~120 个英文单词的「理想文献摘要」（虚拟锚点），"
+    "描述该节按最新要点希望引用什么研究，只写方法/数据/结论特征，不要写具体论文名或链接；\n"
+    "3. 严禁输出任何 URL、DOI 或链接；不要复述写作要点原文；\n"
+    '4. 只输出 JSON：{"keywords": [字符串], "hyde_anchor_text": 字符串}。'
+)
+
+
+class SectionRegenOutput(BaseModel):
+    """单节重生成的 LLM 输出 Schema。"""
+
+    keywords: List[str] = Field(default_factory=list)
+    hyde_anchor_text: str = ""
+
+
+def _norm_regen_input(text: str) -> str:
+    """规范化入参：折叠空白，保证相同要点（仅排版差异）命中同一缓存键。"""
+    return re.sub(r"\s+", " ", str(text or "").strip())
+
+
+def regenerate_section_queries_and_anchor(
+    topic: str,
+    section_title: str,
+    writing_points: str,
+    lit_preference: str = "balanced",
+    llm: Any = None,
+    storage: Any = None,
+) -> Dict[str, Any]:
+    """按最新写作要点重生成单节的检索关键词与锚点摘要（同步入口）。
+
+    - 仅依赖 (topic, section_title, writing_points, lit_preference)；缓存键 = 规范化入参哈希 + 模型；
+    - 复用 llm_cache 表；相同要点重复点击 0 次模型调用；
+    - 未配置 LLM / 调用失败时返回 ok=False + 人话 reason，绝不抛异常，绝不给占位数据冒充成功；
+    - 返回 {ok, keywords: List[str], anchor: str, cached, reason, model}。
+    """
+    points = str(writing_points or "").strip()
+    if not points:
+        return {"ok": False, "reason": "本节写作要点为空：请先填写要点再重生成。",
+                "keywords": [], "anchor": "", "cached": False, "model": ""}
+    mode = str(getattr(llm, "mode", "mock"))
+    model = str(getattr(llm, "model", "") or "")
+    if mode != "llm":
+        return {"ok": False,
+                "reason": "未配置 LLM API Key，智能重生成不可用（检索词与锚点仍可手动修改，0-LLM 功能不受影响）。",
+                "keywords": [], "anchor": "", "cached": False, "model": ""}
+
+    pref = str(lit_preference or "balanced")
+    payload = json.dumps({
+        "topic": _norm_regen_input(topic)[:300],
+        "section_title": _norm_regen_input(section_title)[:200],
+        "writing_points": _norm_regen_input(points)[:2000],
+        "lit_preference": pref,
+    }, ensure_ascii=False)
+
+    # 缓存键 = 规范化入参整体哈希 + 模型（与 translate 同一套 llm_cache 机制）
+    cache_key = ""
+    if storage is not None:
+        try:
+            from core.storage import make_cache_key
+            digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+            cache_key = make_cache_key("outline_section_regen", digest, {"pref": pref}, model)
+            hits = storage.get_llm_cache_batch([cache_key])
+            if cache_key in hits:
+                hit = hits[cache_key].get("payload") or {}
+                kws = [str(k).strip() for k in (hit.get("keywords") or []) if str(k).strip()]
+                anchor = str(hit.get("hyde_anchor_text") or "").strip()
+                if kws and anchor:
+                    return {"ok": True, "keywords": kws[:4], "anchor": anchor,
+                            "cached": True, "reason": "", "model": model}
+        except Exception as exc:  # noqa: BLE001 - 缓存读写失败不影响主链路
+            logger.warning("[outline_regen] 缓存读取失败（跳过缓存）：%s", exc)
+            cache_key = ""
+
+    try:
+        coro = llm._structured(SECTION_REGEN_SYSTEM, payload, SectionRegenOutput)
+        result = asyncio.run(coro) if inspect.iscoroutine(coro) else coro
+        kws = [str(k).strip() for k in (getattr(result, "keywords", None) or []) if str(k).strip()]
+        anchor = str(getattr(result, "hyde_anchor_text", "") or "").strip()
+    except Exception as exc:  # noqa: BLE001 - 重生成失败不能破坏分节数据
+        err = exc if isinstance(exc, LLMError) else classify_llm_error(exc)
+        logger.warning("[outline_regen] 重生成失败（%s）：%s", err.kind, err)
+        return {"ok": False, "reason": f"重生成调用失败（{err.label}）：{str(exc)[:160]}",
+                "keywords": [], "anchor": "", "cached": False, "model": model}
+
+    # 模型部分缺席时用确定性兜底补齐（关键词/锚点都为空才算失败）
+    if not kws:
+        kws = _fallback_keywords(str(topic or section_title), str(section_title), pref)
+    if not anchor:
+        anchor = (
+            f"This section focuses on {str(section_title or 'the topic')} regarding "
+            f"{' '.join(_ascii_tokens(str(topic or ''), 5)) or 'the research topic'}. "
+            + _HYDE_FILLER.get(pref, _HYDE_FILLER["balanced"])
+        )
+    if not kws or not anchor:
+        return {"ok": False, "reason": "模型未返回有效的关键词或锚点，请重试或手动修改。",
+                "keywords": [], "anchor": "", "cached": False, "model": model}
+
+    if storage is not None and cache_key:
+        try:
+            storage.set_llm_cache_batch([{
+                "cache_key": cache_key, "paper_key": "outline_regen",
+                "task_type": "outline_section_regen", "model_name": model,
+                "payload": {"keywords": kws[:4], "hyde_anchor_text": anchor},
+            }])
+        except Exception as exc:  # noqa: BLE001 - 写缓存失败不影响本次返回
+            logger.warning("[outline_regen] 缓存写入失败：%s", exc)
+    return {"ok": True, "keywords": kws[:4], "anchor": anchor,
+            "cached": False, "reason": "", "model": model}
+
 
 
 def _mock_section_eval(candidate: PaperCandidate, section: OutlineSection) -> SectionPaperEval:

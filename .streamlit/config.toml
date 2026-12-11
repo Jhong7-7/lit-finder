@@ -1,5 +1,14 @@
-# Streamlit 部署配置（v2.0）
+# Streamlit 部署配置（v2.0 / v2.1 星辉纸感主题）
 # 云端（Streamlit Community Cloud 等）与本地通用；含安全加固项。
+
+[theme]
+# 默认清爽护眼的浅色纸感主题（「星辉纸感 Starlight Paper」）；
+# 用户在 Settings 里手动切暗色时，core/ui_theme.py 的 CSS 变量会自动切换和谐暗色板。
+base = "light"
+primaryColor = "#6D5BD0"
+backgroundColor = "#FAF9FC"
+secondaryBackgroundColor = "#F3F1F8"
+textColor = "#262335"
 
 [server]
 # 上传文件上限（MB）：本地支持最高 50MB 单份 PDF；云端安全上限由 app.py 内
