@@ -1,7 +1,10 @@
-"""SQLite 持久化与 0-Token 缓存层（M1）。
+"""SQLite 持久化与 0-Token 缓存层（M1 + M2 图谱边缓存）。
 
 红线：① 零重型依赖，仅 sqlite3（WAL + FTS5）；② 单向分层，全项目只有这里出现 SQL；
 ③ URL 绝对隔离，落盘前擦 URL 与裸 DOI；④ 测试隔离，默认库在 data/，测试传临时路径或 :memory:。
+
+M2 增量：新增 `oa_graph_cache`（引文图谱边缓存），`schema_version` 平滑升到 "2"，
+其余 5 张表与 M1 全部接口保持不变。
 """
 
 from __future__ import annotations
@@ -15,7 +18,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 DEFAULT_DB_PATH = "data/litfinder.db"
 
 _DOI_PREFIX = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.I)
@@ -38,6 +41,8 @@ CREATE INDEX IF NOT EXISTS idx_llm_cache_paper ON llm_cache(paper_key); CREATE I
 CREATE TABLE IF NOT EXISTS user_feedback(paper_key TEXT NOT NULL, topic_tag TEXT NOT NULL
   DEFAULT 'global', label INTEGER NOT NULL, updated_at TEXT, PRIMARY KEY (paper_key, topic_tag));
 CREATE VIRTUAL TABLE IF NOT EXISTS papers_fts USING fts5(paper_key UNINDEXED, title, abstract);
+CREATE TABLE IF NOT EXISTS oa_graph_cache(oa_id TEXT PRIMARY KEY, doi TEXT, refs_json TEXT, updated_at TEXT);
+CREATE INDEX IF NOT EXISTS idx_oa_graph_doi ON oa_graph_cache(doi);
 """
 # 已有值优先：ON CONFLICT 右联的裸列名是「库里旧值」，excluded 是「本次新值」。
 _UPSERT = """
@@ -283,6 +288,80 @@ class LitStorage:
             self._conn.commit()
             return int(cur.rowcount or 0)
 
+    # ------------------------------------------------------------------ #
+    # 引文图谱边缓存（M2）：同一批种子重复滚雪球时直接复用已拉取的引文边
+    # ------------------------------------------------------------------ #
+    def get_oa_graph_rows(self, keys: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+        """按 OpenAlex ID 或归一化 DOI 批量取图谱边，返回 {输入键: {oa_id, doi, refs}}。
+
+        命中结果同时以 oa_id 与 doi 两种键回填，调用方按自己手里的键取值即可。
+        """
+        wanted = [str(k).strip() for k in keys or [] if str(k).strip()]
+        if not wanted:
+            return {}
+        ids = [k for k in wanted if k.upper().startswith("W")]
+        dois = [normalize_doi(k) for k in wanted if not k.upper().startswith("W")]
+        found: Dict[str, Dict[str, Any]] = {}
+        with self._lock:
+            select = "SELECT oa_id, doi, refs_json FROM oa_graph_cache WHERE "
+            for column, values in (("oa_id", ids), ("doi", [d for d in dois if d])):
+                for start in range(0, len(values), 300):
+                    chunk = values[start:start + 300]
+                    marks = ",".join("?" * len(chunk))
+                    for row in self._conn.execute(select + f"{column} IN ({marks})", chunk):
+                        try:
+                            refs = json.loads(row["refs_json"] or "[]")
+                        except json.JSONDecodeError:
+                            refs = []
+                        if not isinstance(refs, list):
+                            refs = []
+                        record = {"oa_id": str(row["oa_id"] or ""),
+                                  "doi": normalize_doi(row["doi"]),
+                                  "refs": [str(r) for r in refs if r]}
+                        found[record["oa_id"]] = record
+                        if record["doi"]:
+                            found[record["doi"]] = record
+        # 按「调用方手里的键」回填：原始写法（含 URL 前缀/大小写）也能取到同一条边
+        hits: Dict[str, Dict[str, Any]] = {}
+        for key in dict.fromkeys(wanted):
+            record = found.get(key) or found.get(normalize_doi(key))
+            if record:
+                hits[key] = record
+        return hits
+
+    def get_oa_refs_batch(self, oa_ids: Sequence[str]) -> Dict[str, List[str]]:
+        """{键: referenced_works 列表}；键可以是 OpenAlex ID，也可以是归一化 DOI。"""
+        return {k: list(v["refs"]) for k, v in self.get_oa_graph_rows(oa_ids).items()}
+
+    def set_oa_refs_batch(self, records: Sequence[Dict[str, Any]]) -> int:
+        """批量写图谱边（幂等 upsert）；空引用列表不覆盖已有边，避免抖动丢数据。"""
+        rows = []
+        now = time.strftime(_TS, time.gmtime())
+        for record in records or []:
+            oa_id = str(record.get("oa_id") or "").strip()
+            if not oa_id:
+                continue
+            refs = record.get("refs")
+            if refs is None:
+                refs = record.get("referenced_works") or []
+            rows.append((oa_id, normalize_doi(record.get("doi")),
+                         json.dumps([str(r) for r in refs if r], ensure_ascii=False), now))
+        if not rows:
+            return 0
+        with self._lock:
+            try:
+                self._conn.executemany(
+                    "INSERT INTO oa_graph_cache(oa_id, doi, refs_json, updated_at)"
+                    " VALUES(?, ?, ?, ?) ON CONFLICT(oa_id) DO UPDATE SET"
+                    " doi = COALESCE(NULLIF(excluded.doi, ''), doi),"
+                    " refs_json = CASE WHEN excluded.refs_json IN ('', '[]') THEN refs_json"
+                    " ELSE excluded.refs_json END, updated_at = excluded.updated_at", rows)
+                self._conn.commit()
+            except sqlite3.Error as exc:
+                self._conn.rollback()
+                raise StorageError(f"写入 oa_graph_cache 失败：{exc}") from exc
+        return len(rows)
+
     def set_feedback(self, paper_key: str, label: int, topic_tag: str = "global") -> None:
         key, tag = str(paper_key or ""), str(topic_tag or "global").strip() or "global"
         if not key:
@@ -323,6 +402,7 @@ class LitStorage:
                 size = round(size / 1024, 1)
             return {"papers_count": papers, "llm_cache_count": cached, "liked_count": accepted,
                     "disliked_count": rejected, "db_size_kb": size,
+                    "oa_graph_count": self._scalar("SELECT COUNT(*) FROM oa_graph_cache"),
                     "schema_version": SCHEMA_VERSION, "db_path": self.db_path}
 
     def _scalar(self, sql: str) -> int:

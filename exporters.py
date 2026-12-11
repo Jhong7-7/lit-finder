@@ -266,3 +266,26 @@ def outline_stats(rows: Sequence[Any]) -> Dict[str, Any]:
         if _clean(getattr(row, "oa_pdf_url", "")):
             pdf += 1
     return {"total": len(rows), "by_section": by_section, "pdf": pdf}
+
+
+# --------------------------------------------------------------------------- #
+# 引文滚雪球（M2）：诊断摘要与关联强度文案
+# --------------------------------------------------------------------------- #
+def snowball_caption(result: Any) -> str:
+    """一行诊断摘要：种子数 / 后向 / 前向 / 请求次数 / 缓存命中 / 耗时 / LLM 0 次。"""
+    diag = getattr(result, "diagnostics", None) or {}
+    return (
+        f"解析种子 {getattr(result, 'resolved_seeds_count', 0)} 篇 ｜ "
+        f"后向 {len(getattr(result, 'backward_papers', []) or [])} 篇 ｜ "
+        f"前向 {len(getattr(result, 'forward_papers', []) or [])} 篇 ｜ "
+        f"OpenAlex 请求 {diag.get('openalex_requests', 0)} 次 ｜ "
+        f"缓存命中 {diag.get('cache_hits', 0)} ｜ 耗时 {diag.get('elapsed_ms', 0)} ms ｜ LLM 调用 0 次"
+    )
+
+
+def snowball_strength(paper: Any) -> str:
+    """关联强度文案：后向「被 N/M 篇种子共引」，前向「引用 N/M 篇种子」。"""
+    overlap = int(getattr(paper, "overlap_count", 0) or 0)
+    total = int(getattr(paper, "seed_total", 0) or 0)
+    backward = str(getattr(paper, "direction", "backward") or "backward") == "backward"
+    return (f"被 {overlap}/{total} 篇种子共引" if backward else f"引用 {overlap}/{total} 篇种子")

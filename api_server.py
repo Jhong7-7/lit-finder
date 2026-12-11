@@ -42,8 +42,9 @@ from config_manager import (  # noqa: E402
     nl_to_config_patch,
 )
 from diagnostics import build_diagnosis  # noqa: E402
+from core import graph as citation_graph  # noqa: E402  模块级引用：便于单测注入替身
 from core.storage import StorageError, get_storage  # noqa: E402
-from exporters import reference_list  # noqa: E402
+from exporters import reference_list, snowball_caption  # noqa: E402
 from ranker import (  # noqa: E402
     Embedder,
     LLMClient,
@@ -59,7 +60,7 @@ from schemas import OutlineSection, TopicOutlinePlan  # noqa: E402
 
 logger = logging.getLogger("lit-finder.api")
 
-API_VERSION = "1.3"
+API_VERSION = "1.4"
 
 # 配置落盘文件与 Streamlit 共用：改动一次，两边下次启动都拿到同一份非敏感配置
 CONFIG_FILE = BASE / "engine_config.json"
@@ -173,6 +174,17 @@ class OutlineSearchRequest(BaseModel):
         default=None, description="可选：直接给大纲章节，跳过 LLM 生成"
     )
     cite_styles: List[str] = Field(default_factory=lambda: ["gbt7714", "apa"])
+
+
+class SnowballRequest(BaseModel):
+    """引文滚雪球入参：`dois` 或 `seeds` 至少给一个（0 次 LLM 调用，纯 OpenAlex 图谱）。"""
+
+    dois: List[str] = Field(default_factory=list, description="种子 DOI 列表（超过 10 篇自动截断）")
+    seeds: List[Dict[str, Any]] = Field(
+        default_factory=list, description="或种子对象列表，每项含 doi / title / oa_id 之一")
+    max_backward: int = Field(default=15, description="后向共被引返回上限")
+    max_forward: int = Field(default=15, description="前向施引返回上限")
+    recent_years: int = Field(default=3, description="前向追踪的最近年份窗口")
 
 
 # --------------------------------------------------------------------------- #
@@ -541,6 +553,32 @@ async def search_seed(body: SeedSearchRequest) -> Dict[str, Any]:
 @app.post("/search/outline", dependencies=[Depends(require_auth)])
 async def search_outline(body: OutlineSearchRequest) -> Dict[str, Any]:
     return await run_outline_search(body)
+
+
+@app.post("/graph/snowball", dependencies=[Depends(require_auth)])
+async def graph_snowball(body: SnowballRequest) -> Dict[str, Any]:
+    """1 跳引文滚雪球：后向共被引经典 + 前向最新施引，全链路 0 次大模型调用。"""
+    seeds: List[Any] = [str(d).strip() for d in body.dois if str(d).strip()]
+    seeds += [dict(s) for s in body.seeds if isinstance(s, dict)]
+    if not seeds:
+        raise HTTPException(status_code=400, detail="请提供 dois 或 seeds 之一作为种子")
+    _ensure_storage()  # 图谱边缓存与入库复用同一个本地库单例
+    cfg = read_env()
+    try:
+        result = await citation_graph.run_citation_snowball(
+            seeds,
+            max_backward=max(1, min(int(body.max_backward), 50)),
+            max_forward=max(1, min(int(body.max_forward), 50)),
+            recent_years=max(1, min(int(body.recent_years), 20)),
+            email=str(cfg["email"]),
+        )
+    except Exception as exc:  # noqa: BLE001 - 出口统一脱敏
+        logger.exception("引文滚雪球失败")
+        raise HTTPException(
+            status_code=502,
+            detail=mask_secrets(f"滚雪球失败：{type(exc).__name__}: {exc}", secret_list(cfg)),
+        ) from exc
+    return {"ok": True, **result.model_dump(), "summary": snowball_caption(result)}
 
 
 def main() -> None:

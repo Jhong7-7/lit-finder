@@ -552,12 +552,13 @@ check("outline 无 topic 无 sections → 400", r.status_code == 400, str(r.stat
 api.retrieve_by_outline = _orig_outline  # type: ignore[assignment]
 api.make_llm = _orig_make_llm  # type: ignore[assignment]
 
-# MCP 工具壳：注册了 4 个工具
+# MCP 工具壳：v1.3 注册 4 个工具，M2 追加 snowball_citations（共 5 个）
 import mcp_server as mcp_mod  # noqa: E402
 
 tools = asyncio.run(mcp_mod.server.list_tools())
-check("MCP 暴露 4 个工具",
-      {t.name for t in tools} == {"get_config", "update_config", "search_by_seed", "search_by_outline"},
+check("MCP 暴露 v1.3 的 4 个核心工具 + M2 滚雪球",
+      {"get_config", "update_config", "search_by_seed", "search_by_outline"} <= {t.name for t in tools}
+      and "snowball_citations" in {t.name for t in tools},
       str([t.name for t in tools]))
 
 
@@ -611,7 +612,7 @@ src = Path("app.py").read_text(encoding="utf-8")
 _version_match = re.search(r'APP_STATE_VERSION = "([^"]+)"', src)
 _version = _version_match.group(1) if _version_match else "?"
 check("APP_STATE_VERSION 已升级（≥ v1.3 的 2026-12-11.7）",
-      _version in ("2026-12-11.7", "2026-12-11.8"), _version)
+      _version in ("2026-12-11.7", "2026-12-11.8", "2026-12-11.9"), _version)
 check("版本化键含 config_manager", '"config_manager"' in src)
 Requirement = Path("requirements.txt").read_text(encoding="utf-8")
 check("requirements 含 fastapi/uvicorn/mcp",

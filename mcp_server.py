@@ -1,7 +1,7 @@
 """对外出口 2：MCP 工具壳（stdio）。
 
-四个工具与 FastAPI 端点一一对应，内部直接调用 `api_server.run_seed_search` /
-`run_outline_search`，所以网页、HTTP、MCP 三条入口共用同一条检索链路。
+五个工具与 FastAPI 端点一一对应，内部直接调用 `api_server.run_seed_search` /
+`run_outline_search` / `graph_snowball`，所以网页、HTTP、MCP 三条入口共用同一条链路。
 
 兼容性说明
 ----------
@@ -147,6 +147,30 @@ async def search_by_outline(
         sections=sections,
     )
     return _dumps(await api.run_outline_search(payload))
+
+
+@server.tool()
+async def snowball_citations(
+    dois: Optional[List[str]] = None,
+    seeds: Optional[List[Dict[str, Any]]] = None,
+    max_backward: int = 15,
+    max_forward: int = 15,
+    recent_years: int = 3,
+) -> str:
+    """零 LLM 引文滚雪球：后向共被引经典 + 前向最新施引，返回真实链接与诊断摘要。
+
+    `dois` 给 DOI 列表，或 `seeds` 给 [{doi|title|oa_id}] 列表（两者可混用，超 10 篇自动截断）。
+    全链路 0 次大模型调用，纯 OpenAlex 免费接口 + 本地图谱边缓存。
+    """
+    try:
+        payload = api.SnowballRequest(
+            dois=list(dois or []), seeds=list(seeds or []),
+            max_backward=max_backward, max_forward=max_forward, recent_years=recent_years,
+        )
+        return _dumps(await api.graph_snowball(payload))
+    except Exception as exc:  # noqa: BLE001 - MCP 侧返回结构化错误而不是抛栈
+        detail = getattr(exc, "detail", None) or f"{type(exc).__name__}: {exc}"
+        return _dumps({"ok": False, "error": str(detail)})
 
 
 def main() -> None:

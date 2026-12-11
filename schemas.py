@@ -547,3 +547,46 @@ class SectionPaperRow(ResultRow):
     citation_usage: str = ""
     section_score: float = 0.0
     cited_by_count: int = 0
+
+
+# --------------------------------------------------------------------------- #
+# 引文图谱（M2）：零 LLM 滚雪球挖出的文献与整次结果
+# --------------------------------------------------------------------------- #
+# 固定的四类图谱角色：后向两类（共被引经典 / 高频奠基）+ 前向两类（前沿演进 / 最新追踪）
+GRAPH_ROLES: List[str] = ["共被引经典", "高频奠基", "前沿演进", "最新追踪"]
+ROLE_CO_CITED, ROLE_FOUNDATION = GRAPH_ROLES[0], GRAPH_ROLES[1]
+ROLE_FRONTIER, ROLE_TRACKING = GRAPH_ROLES[2], GRAPH_ROLES[3]
+
+
+class GraphPaper(BaseModel):
+    """滚雪球挖出的一篇文献：标准元数据 + 图谱归属。
+
+    与 PaperCandidate 同一条红线：URL 字段只由代码层从 OpenAlex 真实元数据回填，
+    任何情况下都不进入 LLM prompt。
+    """
+
+    paper_key: str = ""
+    oa_id: str = ""
+    doi: Optional[str] = None
+    title: str = ""
+    year: Optional[int] = None
+    journal: Optional[str] = None
+    authors: List[str] = Field(default_factory=list)
+    abstract: str = ""
+    cited_by_count: int = 0
+    landing_url: str = ""
+    oa_pdf_url: Optional[str] = None
+    direction: str = "backward"         # backward 后向参考 / forward 前向施引
+    graph_role: str = ROLE_FOUNDATION   # 四枚举之一，见 GRAPH_ROLES
+    overlap_count: int = 0              # 被几篇种子共引 / 引用了几篇种子
+    seed_total: int = 0
+    connected_seeds: List[str] = Field(default_factory=list)  # 关联种子标题短摘（≤3）
+
+
+class SnowballResult(BaseModel):
+    """一次滚雪球的完整结果：解析到的种子数 + 后向/前向文献 + 诊断。"""
+
+    resolved_seeds_count: int = 0
+    backward_papers: List[GraphPaper] = Field(default_factory=list)
+    forward_papers: List[GraphPaper] = Field(default_factory=list)
+    diagnostics: Dict[str, Any] = Field(default_factory=dict)

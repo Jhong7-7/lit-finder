@@ -21,16 +21,17 @@
 
 ```
 app.py              Streamlit 三步界面 + 会话状态与版本戳
-schemas.py          Pydantic 模型（PaperCandidate / SearchPlan / PaperEvaluation / ResultRow / 大纲）
+schemas.py          Pydantic 模型（PaperCandidate / SearchPlan / PaperEvaluation / ResultRow / 大纲 / GraphPaper）
 config_manager.py   统一配置中心：EngineConfig / 钳位补丁 / 撤销栈 / 自然语言转补丁
 retrievers.py       三路召回、硬过滤漏斗、诊断、分区召回、按需资源抓取
 ranker.py           粗排、增量精排、跨篇总结、分区精排、BibTeX、URL 回填
 exporters.py        GB/T 7714 与 APA 7 引文、对齐 .bib、带引文大纲 Markdown
 parser.py           上传文档双轨解析（DOI 轨道 / 正文轨道，PyMuPDF）
 report.py           选中文献报告拼装（Part1 总结 + Part2 真实链接）
-core/storage.py     SQLite 持久化 + FTS5 本地检索 + 0-Token LLM 缓存（全项目唯一写 SQL 的地方）
+core/storage.py     SQLite 持久化 + FTS5 本地检索 + 0-Token LLM 缓存 + 引文图谱边缓存（全项目唯一写 SQL 的地方）
+core/graph.py       零 LLM 引文滚雪球：后向共被引 + 前向施引 + 图谱边缓存复用
 diagnostics.py      诊断构建与渲染（人话摘要 + 脱敏 JSON）
-api_server.py       对外 FastAPI 服务（127.0.0.1:8502，7 个端点）
+api_server.py       对外 FastAPI 服务（127.0.0.1:8502，8 个端点）
 mcp_server.py       对外 MCP 工具壳（stdio，4 个工具）
 check_fixes.py      44 项基础回归
 check_upgrade.py    89 项增量回归（上传、参考方向、版本戳）
@@ -38,6 +39,7 @@ check_resources.py  55 项资源抓取与总结回归
 check_outline.py    102 项分区配文献与引文回归
 check_v13.py        147 项配置中心 + 双通道接口回归
 check_m1_storage.py 持久化 / FTS5 / 0-Token 缓存 / 反馈记忆回归
+check_m2_graph.py   引文滚雪球：共被引排序 / 前向交集 / 0 LLM / 缓存复用 / 降级 / UI 与 API
 ```
 
 ## 快速开始
@@ -97,7 +99,21 @@ copy .env.example .env          # 填入 LLM_API_KEY 与 OPENALEX_EMAIL
 - **URL 隔离**：`llm_cache.payload` 落盘前统一擦除 `http(s)://…` 与裸 DOI（`10.xxxx/…`），真实链接仍由代码层回填。
 - **降级**：库只读/磁盘满时，召回与精排照常跑，只在诊断里记一条「本地库写入已降级跳过」。
 
-## 对外接口（v1.3）
+## 零 LLM 引文滚雪球（M2）
+
+新增 `core/graph.py`（≤350 行）：**全程 0 次大模型调用**，只走 OpenAlex 免费接口 + 本地缓存，1 跳「后向共被引 + 前向施引」：
+
+- **Step A · 种子解析与边缓存**：1~10 篇种子（DOI / 标题 / OpenAlex ID / 对象均可，超 10 篇自动截断）；单次 `filter=doi:d1|d2` 批量解析，无 DOI 的按标题单查兜底（最多 5 次）；`oa_graph_cache` 已命中就直接复用引文边，**不再发请求**。
+- **Step B · 后向共被引（🏛️ 共被引经典）**：`Counter` 统计所有种子 `referenced_works` 的出现频次，`overlap_count >= 2` 标「共被引经典」，单篇引用标「高频奠基」；排序 `(共引数降序, 被引降序)`，候选池上限 40、每批 ≤50 取元数据。
+- **Step C · 前向施引（🚀 最新前沿）**：1 次 `filter=cites:W1|W2|W3,from_publication_date:<今年-3>-01-01` + `sort=cited_by_count:desc`，本地算与种子集合的交集；引用 ≥2 篇种子标「前沿演进」，单篇标「最新追踪」；近 3 年不足 5 篇时放宽时间窗补 1 次。
+- **去重与排除**：输入种子（OpenAlex ID + DOI 双通道）绝不回流；后向/前向交叉重复只保留后向；`paper_key` 全域唯一。
+- **URL 隔离**：`landing_url` 只在有真实 DOI 时用标准解析地址，否则用它自己的 OpenAlex 页面；`oa_pdf_url` 只取 `best_oa_location.pdf_url` / 以 `.pdf` 结尾的 `oa_url`，绝不拼装臆造。
+- **自动沉淀**：挖出的文献批量 `upsert_papers` 进 `papers` / `papers_fts`（侧栏本地库可直接搜到）；入库失败只记诊断不中断。
+- **降级**：OpenAlex 429/5xx/超时单路降级（前向挂了后向照常返回），失败原因逐条写入 `diagnostics.warnings`。
+
+UI：Step 3（以文找文 / 主题大纲两种模式的导出区）都有「🕸️ 零成本引文滚雪球（挖共被引经典 & 最新追踪）」按钮 —— 优先用表格勾选的文献（≤10 篇），未勾选则自动取 Top 5 并在提示里说明；结果存 `session_state` 不随交互丢失，分「共被引经典 / 最新前沿」两个子标签页展示角色标签、关联强度（如「被 3/5 篇种子共引」）、年份、被引、真实 DOI / OA PDF 链接，底部可直接复制 GB/T 7714 / APA 引文或下载 `.bib`。
+
+## 对外接口（v1.4）
 
 ### FastAPI（默认 `127.0.0.1:8502`）
 
@@ -114,6 +130,7 @@ copy .env.example .env          # 填入 LLM_API_KEY 与 OPENALEX_EMAIL
 | POST | `/search/seed` | 种子 DOI/标题/检索式 → 结构化结果 + 真实链接 + 诊断摘要 |
 | POST | `/search/outline` | 主题 → 大纲 + 分区配好的真实文献 + GB/T 7714 / APA 引文 |
 | GET | `/storage/stats` | 本地库只读统计（文献数 / 缓存条数 / 👍👎 / 库体积）；库不可用时返回 `available:false` |
+| POST | `/graph/snowball` | 零 LLM 引文滚雪球：`{"dois": [...]}` 或 `{"seeds": [...]}` → 后向共被引经典 + 前向最新施引（真实链接 + 诊断摘要） |
 
 鉴权：`.env` 里 `LITFINDER_API_TOKEN` 留空时只允许本机（`127.0.0.1`）免密调用；配置后所有受保护端点必须带 `Authorization: Bearer <token>`，否则 `401`。
 
@@ -121,15 +138,19 @@ copy .env.example .env          # 填入 LLM_API_KEY 与 OPENALEX_EMAIL
 curl -X POST http://127.0.0.1:8502/search/seed ^
   -H "Authorization: Bearer <token>" -H "Content-Type: application/json" ^
   -d "{\"seed_doi\":\"10.1038/nature12373\",\"requirement\":\"活细胞温度测量方法\"}"
+
+curl -X POST http://127.0.0.1:8502/graph/snowball ^
+  -H "Authorization: Bearer <token>" -H "Content-Type: application/json" ^
+  -d "{\"dois\":[\"10.1038/nature12373\"],\"max_backward\":15,\"max_forward\":15,\"recent_years\":3}"
 ```
 
-### MCP（stdio，4 个工具）
+### MCP（stdio，5 个工具）
 
 ```bash
 .venv\Scripts\python.exe mcp_server.py
 ```
 
-暴露 `get_config` / `update_config` / `search_by_seed` / `search_by_outline`，内部直接复用 FastAPI 的同一套 runner。
+暴露 `get_config` / `update_config` / `search_by_seed` / `search_by_outline` / `snowball_citations`，内部直接复用 FastAPI 的同一套 runner。
 官方 `mcp` 包 1.x 为 `FastMCP`、2.x 更名为 `MCPServer`，`mcp_server.py` 做了自适应导入，两种版本都能跑（本机实测 2.3.0 / Python 3.10）。
 
 ## 自检
@@ -141,6 +162,7 @@ curl -X POST http://127.0.0.1:8502/search/seed ^
 .venv\Scripts\python.exe check_outline.py    # 102 项
 .venv\Scripts\python.exe check_v13.py        # 配置中心 + 双通道接口
 .venv\Scripts\python.exe check_m1_storage.py # SQLite 持久化 + FTS5 + 0-Token 缓存
+.venv\Scripts\python.exe check_m2_graph.py   # 零 LLM 引文滚雪球 + 共被引挖掘
 ```
 
 ## 已知环境限制

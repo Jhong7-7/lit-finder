@@ -52,11 +52,14 @@ from exporters import (  # noqa: E402
     build_outline_markdown,
     outline_stats,
     reference_list,
+    snowball_caption,
+    snowball_strength,
     to_bibtex_aligned,
 )
 from retrievers import Diagnostics, retrieve_all  # noqa: E402
 import ranker as rk  # noqa: E402  模块级引用：便于单测替换 fetch/summarize
 import retrievers as rv  # noqa: E402
+from core import graph as citation_graph  # noqa: E402  M2 零 LLM 引文滚雪球
 from config_manager import (  # noqa: E402
     ConfigManager,
     EngineConfig,
@@ -83,7 +86,7 @@ CONFIG_FILE = BASE / "engine_config.json"
 
 # 会话状态版本：改动 SearchPlan / ResultRow 结构时必须 +1，
 # 否则旧会话里的旧类实例会让新代码直接抛 AttributeError。
-APP_STATE_VERSION = "2026-12-11.8"
+APP_STATE_VERSION = "2026-12-11.9"
 # 版本不一致时需要丢弃的状态键（含控件键，避免旧输入串到新流程）
 _VERSIONED_KEYS = (
     "plan", "bundle", "ranking", "rows", "eval_cache", "feedback", "last_counts",
@@ -98,6 +101,8 @@ _VERSIONED_KEYS = (
     # v1.3：配置中心与会话内的 AI 调参状态
     "config_manager", "engine_config", "ai_instr", "ai_pending", "ai_result",
     "cfg_top_n", "cfg_s2", "cfg_pubmed", "cfg_per_page",
+    # M2：滚雪球结果与提示语
+    "snowball_result", "snowball_note",
 )
 
 
@@ -344,6 +349,97 @@ def render_diagnosis(diag: Optional[Dict[str, Any]], expand: bool = False) -> No
 # --------------------------------------------------------------------------- #
 # session_state：所有状态集中初始化，避免 widget / 状态冲突
 # --------------------------------------------------------------------------- #
+def render_snowball_papers(papers: List[Any], empty_tip: str) -> None:
+    """滚雪球子标签页内的逐篇展示：角色标签 / 关联强度 / 年份 / 被引 / 真实链接。"""
+    if not papers:
+        st.caption(empty_tip)
+        return
+    for paper in papers:
+        year = getattr(paper, "year", None) or "年份未标注"
+        cited = int(getattr(paper, "cited_by_count", 0) or 0)
+        role = str(getattr(paper, "graph_role", "") or "")
+        journal = str(getattr(paper, "journal", "") or "")
+        st.markdown(
+            f"**{getattr(paper, 'title', '') or '未命名文献'}**　{year}"
+            + (f"　·　{journal}" if journal else "")
+            + f"　·　被引 {cited}" + (f"　·　`{role}`" if role else "")
+            + f"　·　{snowball_strength(paper)}")
+        related = [str(s) for s in (getattr(paper, "connected_seeds", None) or []) if str(s)]
+        if related:
+            st.caption("关联种子：" + " ｜ ".join(related[:3]))
+        links: List[str] = []
+        pdf = str(getattr(paper, "oa_pdf_url", "") or "")
+        landing = str(getattr(paper, "landing_url", "") or "")
+        if pdf:
+            links.append(f"📄 [原文 PDF]({pdf})")
+        if landing:
+            links.append(f"🔗 [DOI 跳转]({landing})")
+        if links:
+            st.markdown("　".join(links))
+        st.markdown("")
+
+
+def render_snowball_block(rows: List[Any], selected_ids: Optional[set], key_prefix: str) -> None:
+    """Step 3 的零成本滚雪球操作区：结果存 session_state，不随页面交互丢失。"""
+    st.markdown("---")
+    st.subheader("🕸️ 零成本引文滚雪球")
+    st.caption("纯算法 + OpenAlex 免费接口：后向捞共被引经典，前向追最新施引。全链路 0 次大模型调用。")
+    picked = [r for r in rows if getattr(r, "internal_id", "") in (selected_ids or set())]
+    auto_pick = not picked
+    seeds_source = list(rows)[:5] if auto_pick else picked[:10]
+    clicked = st.button(
+        "🕸️ 零成本引文滚雪球（挖共被引经典 & 最新追踪）",
+        key=f"btn_snowball_{key_prefix}", width="stretch",
+        help="以勾选的文献为种子（最多 10 篇）；未勾选时自动取当前结果 Top 5。不调用任何大模型。",
+    )
+    if clicked:
+        if not seeds_source:
+            st.warning("当前没有可用文献作为种子：请先跑出结果，或在表格里勾选几篇。")
+        else:
+            seeds = [{"doi": str(getattr(r, "doi", "") or ""),
+                      "title": str(getattr(r, "title", "") or "")} for r in seeds_source]
+            try:
+                with st.spinner("沿引文网络滚动（0 次 LLM 调用）…"):
+                    result = asyncio.run(citation_graph.run_citation_snowball(seeds, storage=storage))
+            except Exception as exc:  # noqa: BLE001 - UI 层兜底，失败不污染旧结果
+                st.session_state["snowball_result"] = None
+                st.session_state["snowball_note"] = ""
+                st.error(f"滚雪球失败：{type(exc).__name__}: {exc}")
+            else:
+                st.session_state["snowball_result"] = result
+                st.session_state["snowball_note"] = (
+                    f"未勾选文献，已自动取当前结果 Top {len(seeds_source)} 作为种子。"
+                    if auto_pick else f"以勾选的 {len(seeds_source)} 篇为种子。")
+                st.rerun()
+
+    result = st.session_state.get("snowball_result")
+    if result is None:
+        return
+    note = str(st.session_state.get("snowball_note") or "")
+    if note:
+        st.caption(note)
+    st.caption(snowball_caption(result))
+    for warning in (getattr(result, "diagnostics", {}) or {}).get("warnings") or []:
+        st.warning(str(warning))
+    tab_back, tab_fwd = st.tabs(["🏛️ 共被引经典（后向参考）", "🚀 最新前沿（前向施引）"])
+    with tab_back:
+        render_snowball_papers(result.backward_papers,
+                               "没有挖到共被引文献：种子可能缺少 references 或全被过滤。")
+    with tab_fwd:
+        render_snowball_papers(result.forward_papers,
+                               "没有挖到近年前沿文献：可放宽 recent_years 或改用有 DOI 的种子。")
+    mined = list(result.backward_papers) + list(result.forward_papers)
+    if mined:
+        st.markdown("**滚雪球文献标准引文（可直接复制）**")
+        style = st.radio("引文样式", STYLE_KEYS, format_func=lambda k: STYLE_LABELS.get(k, k),
+                         horizontal=True, key=f"cite_style_snow_{key_prefix}")
+        st.code(reference_list(mined, style, number_by_global=False), language="text")
+        st.download_button("⬇️ 下载滚雪球 .bib", data=to_bibtex_aligned(mined).encode("utf-8"),
+                           file_name="lit_finder_snowball.bib", mime="application/x-bibtex",
+                           key=f"dl_snow_{key_prefix}")
+        st.caption("引文由代码按 OpenAlex 真实元数据拼装，模型未参与；链接均来自接口原始字段。")
+
+
 def init_state() -> None:
     # 会话版本戳：schema 一改，旧会话里的 SearchPlan / ResultRow 就是「旧类实例」，
     # 新代码按新字段访问会直接 AttributeError。这里先整体丢弃旧状态再重建。
@@ -384,6 +480,8 @@ def init_state() -> None:
         "paper_type_in": PAPER_TYPES[0],
         "split_in": True,
         "target_in": 5,
+        "snowball_result": None,
+        "snowball_note": "",
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -1367,6 +1465,9 @@ if (
                     st.session_state.get("submitted_req", ""),
                 )
 
+            # ---- M2：零成本引文滚雪球（后向共被引 + 前向施引，0 次 LLM）------ #
+            render_snowball_block(rows, selected_ids, "seed")
+
 
 # --------------------------------------------------------------------------- #
 # 主题模式 · Step 2：大纲人工把关（可编辑章节 / 增删 / 改检索词）
@@ -1661,6 +1762,9 @@ if (
                 mime="text/plain",
                 key="dl_outline_txt",
             )
+
+        # ---- M2：零成本引文滚雪球（主题模式无勾选，自动取 Top 5 作种子）---- #
+        render_snowball_block(outline_rows, None, "outline")
 
     if outline_diag:
         with st.expander("分区召回与精排诊断"):
