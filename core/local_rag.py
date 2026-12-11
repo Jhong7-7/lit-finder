@@ -64,7 +64,8 @@ def _locale_vectors(texts: Sequence[str]) -> List[List[float]]:
 
 
 def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
-    if not a or not b:
+    """维度不一致直接返回 0（交由词面特征决定排序），绝不抛 ValueError。"""
+    if not a or not b or len(a) != len(b):
         return 0.0
     return float(sum(x * y for x, y in zip(a, b)))
 

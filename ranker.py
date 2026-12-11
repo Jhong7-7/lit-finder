@@ -646,7 +646,13 @@ class MockLLMClient:
 # Embedding
 # --------------------------------------------------------------------------- #
 class Embedder:
-    """OpenAI 兼容 /embeddings；未配置则用内置离线哈希向量（无下载、可复现）。"""
+    """双模向量器：远程语义（OpenAI 兼容 `/embeddings`）+ 本地哈希兜底。
+
+    - 未配置 `api_key` / `base_url` / `model` 时走本地哈希（零依赖、可复现）；
+    - 远程模式先查 SQLite `embedding_cache`（float32 BLOB），命中即 0 请求；
+    - 任一批次异常（超时 / 鉴权 / 条数或维度不符 / NaN、Inf）**整个实例降级**到哈希，
+      且**绝不把哈希向量写回 `embedding_cache`**，避免污染后续命中。
+    """
 
     def __init__(
         self,
@@ -655,35 +661,118 @@ class Embedder:
         base_url: str = "",
         force_local: bool = False,
         dim: int = 512,
+        storage: Any = None,
+        batch_size: int = 32,
+        timeout: float = 15.0,
+        max_chars: int = 2000,
     ) -> None:
         self.model = model
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.force_local = force_local
         self.dim = dim
-        self.mode = "api" if (api_key and base_url and not force_local) else "local"
+        self.storage = storage
+        self.batch_size = max(1, int(batch_size))
+        self.timeout = float(timeout)
+        self.max_chars = max(1, int(max_chars))
+        self.mode = "api" if (api_key and base_url and model and not force_local) else "local"
+        self._api_broken = False
+        self.stats: Dict[str, Any] = {"mode": "remote" if self.mode == "api" else "hash",
+                                      "cache_hits": 0, "cache_misses": 0,
+                                      "remote_calls": 0, "fallbacks": 0}
 
+    # ---- 对外 ---- #
     async def embed(self, texts: Sequence[str]) -> np.ndarray:
-        if self.mode == "api":
+        prepared = [self._prepare(text) for text in texts]
+        if self.mode == "api" and not self._api_broken:
             try:
-                return await self._embed_api(texts)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Embedding API 失败，降级本地向量：%s: %s", type(exc).__name__, exc)
-        return self._embed_local(texts)
+                return await self._embed_remote(prepared)
+            except Exception as exc:  # noqa: BLE001 —— 远程失败必须降级而不是中断检索
+                self._api_broken = True
+                self.stats["mode"] = "hash_fallback"
+                self.stats["fallbacks"] += 1
+                logger.warning("Embedding 远程失败，本次实例降级本地哈希：%s: %s",
+                               type(exc).__name__, exc)
+        return self._embed_local(prepared)
 
-    async def _embed_api(self, texts: Sequence[str]) -> np.ndarray:
-        async with httpx.AsyncClient(timeout=30) as client:
+    def embed_stats(self) -> Dict[str, Any]:
+        """给诊断摘要用：mode / 缓存命中 / 远程调用次数。"""
+        return dict(self.stats)
+
+    # ---- 内部 ---- #
+    def _prepare(self, text: Any) -> str:
+        """脱敏 + 截断 + 空白占位：既防 URL/DOI 外泄，也避免上游对空串报 400。"""
+        cleaned = _scrub_urls(str(text or "")).strip()
+        if not cleaned:
+            cleaned = "[empty]"
+        return cleaned[: self.max_chars]
+
+    def _store(self) -> Any:
+        return _storage_handle(self.storage)
+
+    async def _embed_remote(self, texts: Sequence[str]) -> np.ndarray:
+        from core.storage import make_embed_key
+
+        store = self._store()
+        keys = [make_embed_key(self.model, text) for text in texts]
+        cached: Dict[str, List[float]] = {}
+        if store is not None:
+            try:
+                cached = store.get_embeddings_batch(keys)
+            except Exception as exc:  # noqa: BLE001 —— 缓存不可用不影响远程请求
+                logger.warning("[storage] 向量缓存读取降级：%s", exc)
+                cached = {}
+        out: List[Optional[np.ndarray]] = [None] * len(texts)
+        todo: List[tuple] = []
+        width: Optional[int] = None
+        for index, (text, key) in enumerate(zip(texts, keys)):
+            vector = cached.get(key)
+            if vector and (width is None or len(vector) == width):
+                width = len(vector)
+                out[index] = np.asarray(vector, dtype=np.float32)
+            else:
+                todo.append((index, key, text))
+        self.stats["cache_hits"] += len(texts) - len(todo)
+        self.stats["cache_misses"] += len(todo)
+
+        for start in range(0, len(todo), self.batch_size):
+            batch = todo[start:start + self.batch_size]
+            matrix = await self._request([item[2] for item in batch])
+            if width is None:
+                width = int(matrix.shape[1])
+            elif matrix.shape[1] != width:
+                raise ValueError(f"向量维度不一致：{matrix.shape[1]} != {width}")
+            if store is not None:
+                try:
+                    store.upsert_embeddings_batch([
+                        dict(embed_key=key, model_name=self.model, vector=list(map(float, row)))
+                        for row, (_, key, _) in zip(matrix, batch)])
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("[storage] 向量缓存写入降级：%s", exc)
+            for row, (index, _, _) in zip(matrix, batch):
+                out[index] = row
+        filled = [vec if vec is not None else np.zeros(width or 1, dtype=np.float32) for vec in out]
+        return np.vstack(filled).astype(np.float32)
+
+    async def _request(self, texts: Sequence[str]) -> np.ndarray:
+        self.stats["remote_calls"] += 1
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
             resp = await client.post(
                 self.base_url + "/embeddings",
                 headers={"Authorization": f"Bearer {self.api_key}"},
                 json={"model": self.model, "input": list(texts)},
             )
             resp.raise_for_status()
-            data = resp.json().get("data", [])
-            data = sorted(data, key=lambda x: x.get("index", 0))
-            mat = np.asarray([d["embedding"] for d in data], dtype=np.float32)
-            norms = np.linalg.norm(mat, axis=1, keepdims=True)
-            return mat / np.maximum(norms, 1e-12)
+            data = sorted(resp.json().get("data") or [], key=lambda x: x.get("index", 0))
+        if len(data) != len(texts):
+            raise ValueError(f"返回条数不匹配：{len(data)} != {len(texts)}")
+        matrix = np.asarray([item.get("embedding") or [] for item in data], dtype=np.float32)
+        if matrix.ndim != 2 or not matrix.size:
+            raise ValueError("向量返回为空或形状非法")
+        if not np.all(np.isfinite(matrix)):  # 拦截 NaN / Inf
+            raise ValueError("向量包含 NaN 或 Inf")
+        norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+        return matrix / np.maximum(norms, 1e-12)
 
     def _embed_local(self, texts: Sequence[str]) -> np.ndarray:
         vectors = np.zeros((len(texts), self.dim), dtype=np.float32)
@@ -737,7 +826,9 @@ class Ranking:
         neg_w = float(neg_weight)
 
         def mean_vec(ids: Sequence[str]) -> Optional[np.ndarray]:
-            vs = [self.vectors[i] for i in ids if i in self.vectors]
+            # 维度不一致的向量直接跳过：本地哈希(512) 与远程模型(768/1024…) 可能混存
+            vs = [self.vectors[i] for i in ids
+                  if i in self.vectors and self.vectors[i].shape == q.shape]
             return np.mean(vs, axis=0) if vs else None
 
         pos = mean_vec(pos_ids)
@@ -751,7 +842,8 @@ class Ranking:
             q = q / norm
         self.query_vec = q
         self.scores = {
-            cid: float(np.dot(vec, q)) for cid, vec in self.vectors.items()
+            cid: (float(np.dot(vec, q)) if vec.shape == q.shape else 0.0)
+            for cid, vec in self.vectors.items()
         }
         index = {c.internal_id: c for c, _ in self.pairs}
         self.pairs = sorted(
@@ -777,6 +869,11 @@ async def coarse_rank(
     vecs = await embedder.embed(texts)
     q = vecs[0]
     mat = vecs[1:]
+    if mat.size and mat.shape[1] != q.shape[0]:  # 维度不一致：整批退回哈希，绝不抛 ValueError
+        logger.warning("粗排向量维度不一致（%s vs %s），已回退本地哈希",
+                       mat.shape[1], q.shape[0])
+        vecs = embedder._embed_local(texts)
+        q, mat = vecs[0], vecs[1:]
     scores = mat @ q
     vectors = {c.internal_id: mat[i] for i, c in enumerate(candidates)}
     pairs = sorted(

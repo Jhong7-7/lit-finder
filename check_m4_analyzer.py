@@ -139,10 +139,11 @@ radar = asyncio.run(an.analyze_consensus_and_conflicts(PAPERS, store, topic="纳
                                                        diagnostics=diag, llm=fake))
 check("返回共识 / 冲突 / 研究空白三段结构",
       {"consensus_points", "conflict_points", "research_gaps"} <= set(radar), str(sorted(radar))[:90])
-check("共识点含结论 / 强度 / 依据",
+check("共识点含结论 / 强度 / 依据（v1.6.1：≤2 篇支撑的「强共识」被代码降级）",
       radar["consensus_points"][0]["claim"].startswith("测温精度")
-      and radar["consensus_points"][0]["strength"] == "强共识"
-      and bool(radar["consensus_points"][0]["summary"]), str(radar["consensus_points"][0])[:90])
+      and radar["consensus_points"][0]["strength"] == "初步共识"
+      and "支撑文献不足3篇" in str(radar["consensus_points"][0].get("heterogeneity_note"))
+      and bool(radar["consensus_points"][0]["summary"]), str(radar["consensus_points"][0])[:110])
 check("越界编号 [99] 被过滤，只剩 1..N 内编号",
       radar["consensus_points"][0]["supporting_refs"] == [1, 2],
       str(radar["consensus_points"][0]["supporting_refs"]))

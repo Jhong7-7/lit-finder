@@ -613,12 +613,18 @@ class DeepExtractionPayload(BaseModel):
 # 模型只允许输出「结论 + 局部编号 1..N + 坐标」，真实标题/DOI/原文由代码回填。
 # --------------------------------------------------------------------------- #
 class ConsensusPoint(BaseModel):
-    """一条学界共识：supporting_refs 是局部编号（1..N），越界编号由代码过滤。"""
+    """一条学界共识：supporting_refs 是局部编号（1..N），越界编号由代码过滤。
+
+    v1.6.1 起新增 `heterogeneity_note`：模型必须说明支撑文献在设计/人群/样本量/指标上的
+    异质性；口径一致时填「研究口径基本一致」。合法支撑不足 3 篇却被标「强共识」时，
+    由代码强制降级为「初步共识」并在此字段追加降级说明。
+    """
 
     claim: str = ""
     supporting_refs: List[int] = Field(default_factory=list)
-    strength: str = "初步共识"          # 强共识 / 初步共识
+    strength: str = "初步共识"          # 强共识 / 初步共识 / 条件性一致
     summary: str = ""
+    heterogeneity_note: str = ""
 
 
 class ConflictSide(BaseModel):
@@ -645,7 +651,11 @@ class ConsensusRadarPayload(BaseModel):
 
 
 class FactCheckItem(BaseModel):
-    """一条（论断, 引用序号）的核验结论；evidence_ref 必须能在 SQLite 查到。"""
+    """一条（论断, 引用序号）的核验结论；evidence_ref 必须能在 SQLite 查到。
+
+    v1.6.1 起把「支持」与「过度推断」拆成两个可空字段（默认空串，保证旧缓存可解析）：
+    `supported_part` 是原文明确支持的具体事实，`unsupported_part` 是草稿里超出原文的片段。
+    """
 
     claim_id: str = ""
     ref_num: int = 0
@@ -653,6 +663,8 @@ class FactCheckItem(BaseModel):
     reason: str = ""
     evidence_ref: str = ""
     suggestion: str = ""
+    supported_part: str = ""
+    unsupported_part: str = ""
 
 
 class FactCheckPayload(BaseModel):

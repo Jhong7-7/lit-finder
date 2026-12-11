@@ -110,10 +110,19 @@ FIELD_BOUNDS: Dict[str, Dict[str, Any]] = {
     },
     "language": {"label": "语言过滤", "type": "str?", "desc": "ISO-639-1 两字母代码，null = 不限"},
     "require_abstract": {"label": "必须有摘要", "type": "bool", "desc": "无摘要文献直接剔除"},
+    "embedding_model": {
+        "label": "Embedding 模型",
+        "type": "str",
+        "desc": "留空 = 本地哈希向量；填入 OpenAI 兼容模型名则走 /v1/embeddings 并缓存向量",
+    },
 }
 
 # 配置字段全量清单（LLM 只能在这份白名单里改）
 PATCHABLE_FIELDS: List[str] = list(FIELD_BOUNDS.keys())
+# 敏感字段：**不**进 AI 调参白名单，只允许 .env 或精确 PATCH /config（防提示词注入 SSRF）
+SENSITIVE_PATCH_FIELDS: Tuple[str, ...] = ("embedding_api_base",)
+# diff 展示范围 = 可调参数 + 敏感字段（精确 PATCH 改完也要能看到变更）
+DIFF_FIELDS: List[str] = PATCHABLE_FIELDS + list(SENSITIVE_PATCH_FIELDS)
 LIST_OP_FIELDS: List[str] = ["add_extract_columns", "remove_extract_columns"]
 
 
@@ -151,6 +160,14 @@ def _as_bool(value: Any, default: bool) -> bool:
     if text in {"false", "0", "no", "n", "off", "否", "关", "关闭", "禁用"}:
         return False
     return default
+
+
+def _clean_api_base(value: Any) -> str:
+    """Embedding 服务地址归一：只接受 http(s)://，去掉末尾斜杠；非法值归一为空串。"""
+    text = str(value or "").strip().rstrip("/")
+    if not text:
+        return ""
+    return text if re.match(r"^https?://[^\s]+$", text, re.I) else ""
 
 
 def _clamp_year(value: Any) -> Optional[int]:
@@ -212,6 +229,20 @@ class EngineConfig(BaseModel):
     year_max: Optional[int] = None
     language: Optional[str] = None
     require_abstract: bool = True
+    # 语义向量（v1.6.1）：模型名非空且存在可用 Key 时走远程 /embeddings，否则本地哈希
+    embedding_model: str = ""
+    # 地址只允许 .env / 精确 PATCH 修改；绝不由自然语言补丁写入（防 SSRF）
+    embedding_api_base: str = ""
+
+    @field_validator("embedding_model", mode="before")
+    @classmethod
+    def _v_embed_model(cls, v: Any) -> str:
+        return str(v or "").strip()[:120]
+
+    @field_validator("embedding_api_base", mode="before")
+    @classmethod
+    def _v_embed_base(cls, v: Any) -> str:
+        return _clean_api_base(v)
 
     # ---- 字段级钳位（mode="before"：任何来源的值都先夹到边界内） ---- #
     @field_validator("top_n", mode="before")
@@ -383,13 +414,12 @@ def _check_int(field: str, raw: Any, warnings: List[str]) -> Optional[int]:
 
 
 def apply_patch(
-    current: EngineConfig, patch: Any
+    current: EngineConfig, patch: Any, allow_sensitive: bool = False
 ) -> Tuple[EngineConfig, List[Dict[str, Any]], List[str]]:
     """把补丁安全地合进当前配置。
 
-    返回 `(new_config, diff, warnings)`：
-    - diff：真实发生变化的字段（before/after），可直接拼成变更摘要；
-    - warnings：越界钳位、非法值、年份区间颠倒等提示，UI 原样展示即可。
+    `allow_sensitive=True` 只应由「精确 PATCH /config」传入：自然语言补丁与
+    Streamlit 侧边栏一律走默认 False，`embedding_api_base` 会被拦下并记 warning。
     """
     raw = _patch_raw(patch)
     warnings: List[str] = []
@@ -513,6 +543,22 @@ def apply_patch(
             warnings.append(f"无法识别语言 {value!r}，已清除语言过滤（可填 en / zh / ja …）")
         data["language"] = parsed_lang
 
+    # ---- 6) 敏感字段：只允许精确 PATCH；地址必须 http(s):// ---- #
+    for field in SENSITIVE_PATCH_FIELDS:
+        if field not in raw:
+            continue
+        value = raw.pop(field)
+        if not allow_sensitive:
+            warnings.append(
+                f"{field} 不允许通过 AI 调参或侧边栏修改（防提示词注入引发 SSRF）；"
+                f"请改用 .env 或精确 PATCH /config")
+            continue
+        cleaned = _clean_api_base(value)
+        if str(value or "").strip() and not cleaned:
+            warnings.append(f"{field}={value!r} 不是合法的 http(s):// 地址，已忽略该项")
+            continue
+        data[field] = cleaned
+
     # 年份区间顺序保护
     if data.get("year_min") and data.get("year_max") and int(data["year_min"]) > int(data["year_max"]):
         low, high = int(data["year_max"]), int(data["year_min"])
@@ -529,7 +575,7 @@ def apply_patch(
     diff: List[Dict[str, Any]] = []
     before = current.model_dump()
     after = new_config.model_dump()
-    for field in PATCHABLE_FIELDS:
+    for field in DIFF_FIELDS:
         if before.get(field) != after.get(field):
             diff.append({"field": field, "before": before.get(field), "after": after.get(field)})
     return new_config, diff, warnings
@@ -567,8 +613,10 @@ class ConfigManager:
         return len(self._undo)
 
     # ---- 写 ---- #
-    def apply_patch(self, patch: Any) -> Tuple[EngineConfig, List[Dict[str, Any]], List[str]]:
-        new_config, diff, warnings = apply_patch(self._config, patch)
+    def apply_patch(self, patch: Any, allow_sensitive: bool = False
+                    ) -> Tuple[EngineConfig, List[Dict[str, Any]], List[str]]:
+        new_config, diff, warnings = apply_patch(
+            self._config, patch, allow_sensitive=allow_sensitive)
         if diff:
             self._push_undo(self._config)
             self._config = new_config
@@ -617,7 +665,7 @@ class ConfigManager:
         after = self._config.model_dump()
         diff = [
             {"field": f, "before": before.get(f), "after": after.get(f)}
-            for f in PATCHABLE_FIELDS
+            for f in DIFF_FIELDS
             if before.get(f) != after.get(f)
         ]
         warnings = [] if diff else ["撤销后配置与当前一致"]

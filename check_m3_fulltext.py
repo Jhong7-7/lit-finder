@@ -252,7 +252,7 @@ httpd.shutdown()
 print("\n[D] 存储层 M3：三张新表 / 二次命中 / FTS / 统计")
 store = LitStorage(str(DB_FILE))
 stats0 = store.get_stats()
-check("schema_version 平滑升到 3", stats0["schema_version"] == "3", stats0["schema_version"])
+check("schema_version ≥3（v1.6.1 起为 4）", int(stats0["schema_version"]) >= 3, stats0["schema_version"])
 check("M1/M2 统计项未退化",
       all(k in stats0 for k in ("papers_count", "llm_cache_count", "oa_graph_count")), str(list(stats0)))
 check("新增全文与表格统计项",

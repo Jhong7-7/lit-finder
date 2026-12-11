@@ -241,6 +241,29 @@ async def check_draft_citations(
         return _dumps({"ok": False, "error": str(detail)})
 
 
+@server.tool()
+async def lookup_paper(
+    query: str = "",
+    queries: Optional[List[str]] = None,
+    limit: int = 5,
+    force_online: bool = False,
+) -> str:
+    """精准查单篇（v1.6.1）：DOI / `https://doi.org/…` / PMID / 论文标题直查，严格 0 次 LLM 调用。
+
+    本地库命中直接返回；未命中并发查 OpenAlex + PubMed，标题按归一化相似度打分
+    （≥0.85 精确匹配，0.60~0.85 高相似，<0.60 醒目提示请核对），命中自动沉淀入本地库。
+    传 `queries`（最多 5 条）走批量，`query` 单条。
+    """
+    try:
+        payload = api.LookupRequest(
+            query=query, queries=[str(q) for q in (queries or [])],
+            limit=max(1, min(int(limit), 10)), force_online=bool(force_online))
+        return _dumps(await api.search_lookup(payload))
+    except Exception as exc:  # noqa: BLE001 - MCP 侧返回结构化错误而不是抛栈
+        detail = getattr(exc, "detail", None) or f"{type(exc).__name__}: {exc}"
+        return _dumps({"ok": False, "error": str(detail)})
+
+
 def main() -> None:
     transport = os.getenv("LITFINDER_MCP_TRANSPORT", "stdio").strip() or "stdio"
     print(f"[lit-finder] MCP {MCP_FLAVOR}，transport={transport}", file=sys.stderr)

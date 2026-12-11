@@ -22,6 +22,8 @@ from ranker import _scrub_urls
 
 MAX_PAPERS, MIN_PAPERS, EVIDENCE_WORDS = 8, 2, 150
 MAX_CLAIMS = 15
+STRENGTHS = ("强共识", "初步共识", "条件性一致")
+CACHE_SALT = "v2"  # v1.6.1：新增 heterogeneity_note / 两段式核验，旧缓存必须整体失效
 OVERFLOW = "越界引用"
 VERDICTS = ("完全支持", "部分支持/过度推断", "与原文矛盾", "证据不足")
 ATTRIBUTIONS = ("样本差异", "方法差异", "指标定义差异", "时间/背景差异", "其他")
@@ -33,9 +35,10 @@ METHOD_HINTS = (
     ("基准/评测研究", ("benchmark", "评测", "evaluation suite", "leaderboard")),
 )
 CONSENSUS_SYSTEM = """你是学术共识与冲突分析师。只能依据 papers 的标题、年份、方法标签与 evidence 判断，禁止引入外部知识。
-规则：1) 只能引用 1..N 的 ref 编号，不得编造；2) 每条共识给 claim(≤40字)、supporting_refs(≥1)、strength(仅「强共识」/「初步共识」)、summary(≤40字)；
-3) 每条冲突给 topic、side_a/side_b(各含 stance 与 refs，两侧都必须有支撑编号)、attribution(仅「样本差异」「方法差异」「指标定义差异」「时间/背景差异」「其他」)、explanation(≤60字)；
-4) research_gaps 给 1~3 条；5) 证据不足宁可不写，不得输出链接、DOI 或页码。
+规则：1) 只能引用 1..N 的 ref 编号，不得编造；2) 每条共识给 claim(≤40字)、supporting_refs(≥1)、strength(仅「强共识」/「初步共识」/「条件性一致」)、summary(≤40字)、heterogeneity_note(≤40字)；
+3) 判断强度时必须区分「文献数量」与「证据强度」：综合核对研究设计、人群/实验条件、样本量与测量口径；小样本、高异质性或仅 1~2 篇支撑的研究**不得**标「强共识」，至多「初步共识」或「条件性一致」；heterogeneity_note 要写明具体异质性来源，若设计、人群、样本量、指标口径均一致则填「研究口径基本一致」；
+4) 每条冲突给 topic、side_a/side_b(各含 stance 与 refs，两侧都必须有支撑编号)、attribution(仅「样本差异」「方法差异」「指标定义差异」「时间/背景差异」「其他」)、explanation(≤60字)；
+5) research_gaps 给 1~3 条；6) 证据不足宁可不写，不得输出链接、DOI 或页码。
 严格输出 JSON：{"consensus_points": [...], "conflict_points": [...], "research_gaps": [...]}"""
 
 
@@ -125,9 +128,17 @@ def _assemble(items: List[Dict[str, Any]], raw: Dict[str, Any], diag: Dict[str, 
         if not claim or not refs:
             diag["filtered_points"] += 1
             continue
+        strength = str(_get(point, "strength") or "").strip()
+        if strength not in STRENGTHS:
+            strength = "初步共识"
+        note = str(_get(point, "heterogeneity_note") or "").strip()
+        if strength == "强共识" and len(refs) <= 2:  # 硬门禁：≤2 篇支撑不可能构成强共识
+            strength = "初步共识"
+            note = (note + "；" if note else "") + "支撑文献不足3篇，已自动降级"
+            diag["downgraded_consensus"] = int(diag.get("downgraded_consensus", 0)) + 1
         consensus.append(dict(
             claim=claim, supporting_refs=refs, summary=str(_get(point, "summary") or "").strip(),
-            strength="强共识" if str(_get(point, "strength") or "") == "强共识" else "初步共识"))
+            strength=strength, heterogeneity_note=note or "研究口径基本一致"))
     conflicts: List[Dict[str, Any]] = []
     for point in raw.get("conflict_points") or []:
         sides = []
@@ -216,7 +227,8 @@ async def analyze_consensus_and_conflicts(papers: Sequence[Any], storage: Any, t
 
     model_name = str(getattr(llm, "model", "") or "")
     use_llm = getattr(llm, "mode", "mock") == "llm"
-    cache_key = make_cache_key("consensus_conflict", "|".join(item["paper_key"] for item in items),
+    cache_key = make_cache_key(f"consensus_conflict:{CACHE_SALT}",
+                               "|".join(item["paper_key"] for item in items),
                                {"topic": topic_text}, model_name,
                                float(getattr(llm, "temperature", 0.0) or 0.0))
     cached: Dict[str, Any] = {}

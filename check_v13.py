@@ -366,7 +366,8 @@ check("/health 带配置摘要", "TopN" in str(r.json().get("config_summary")))
 
 r = client.get("/config")
 body = r.json()
-check("/config 200 且含 12 个边界", r.status_code == 200 and len(body["bounds"]) == 12, str(len(body.get("bounds", {}))))
+check("/config 200 且含不少于 12 个边界（v1.6.1 起含 embedding 字段）",
+      r.status_code == 200 and len(body["bounds"]) >= 12, str(len(body.get("bounds", {}))))
 check("/config 边界含 top_n 5~50",
       body["bounds"]["top_n"]["min"] == 5 and body["bounds"]["top_n"]["max"] == 50,
       str(body["bounds"].get("top_n")))

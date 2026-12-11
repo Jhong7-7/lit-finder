@@ -122,7 +122,11 @@ def build_diagnosis(
 
 
 def diagnose_text(diag: Dict[str, Any], secrets: Optional[List[str]] = None) -> str:
-    """把诊断字典渲染成可复制的脱敏文本（JSON）。"""
+    """把诊断字典渲染成可复制的脱敏文本（JSON）。
+
+    `secrets` 由调用方传入（LLM / S2 / **EMBEDDING** 三类 Key 都要给），
+    `mask_secrets` 会逐条替换为 `***`，再做正则兜底。
+    """
     import json
 
     from retrievers import mask_secrets
@@ -136,6 +140,7 @@ def diagnose_text(diag: Dict[str, Any], secrets: Optional[List[str]] = None) -> 
             "routes": diag.get("routes"),
             "llm": diag.get("llm"),
             "notes": diag.get("notes"),
+            "embed": diag.get("embed"),
         },
         ensure_ascii=False,
         indent=2,

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import time
@@ -18,6 +19,7 @@ import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, timedelta
+from difflib import SequenceMatcher
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 from urllib.parse import quote
 
@@ -41,6 +43,8 @@ OA_MAX_PAGES = 3
 _MASK_RULES = [
     (re.compile(r"(sk-[A-Za-z0-9_\-]{6,})"), "sk-***"),
     (re.compile(r"(?i)(x-api-key[\"']?\s*[:=]\s*[\"']?)([^\s\"',}&]+)"), r"\1***"),
+    # v1.6.1：EMBEDDING_API_KEY 与通用 api_key 一样必须遮蔽，且要覆盖大写环境变量写法
+    (re.compile(r"(?i)(embedding[_-]?api[_-]?key[\"']?\s*[:=]\s*[\"']?)([^\s\"',}&]+)"), r"\1***"),
     (re.compile(r"(?i)(api[_-]?key[\"']?\s*[:=]\s*[\"']?)([^\s\"',}&]+)"), r"\1***"),
     (re.compile(r"(?i)(mailto[=:])([^\s&,]+)"), r"\1***"),
     (re.compile(r"([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})"), r"***@\2"),
@@ -1692,3 +1696,235 @@ async def retrieve_by_outline(
         funnel=dedup_stats.get("funnel", []),
         notes=sink.notes,
     )
+
+
+# --------------------------------------------------------------------------- #
+# 精准查单篇（v1.6.1）：DOI / PMID / 标题直查，**全程 0 次大模型调用**
+# --------------------------------------------------------------------------- #
+LOOKUP_MAX_BATCH = 5
+LOOKUP_MAX_LIMIT = 10
+_LOOKUP_DOI_URL = re.compile(r"^https?://(?:dx\.)?doi\.org/\s*", re.I)
+_LOOKUP_DOI = re.compile(r"^(?:doi\s*[:：]\s*)?(10\.\d{4,9}/\S+)$", re.I)
+_LOOKUP_PMID = re.compile(r"^(?:pmid\s*[:：]?\s*)?(\d{6,9})$", re.I)
+_LOOKUP_TITLE_PREFIX = re.compile(r"^(?:title|标题|题目)\s*[:：]\s*", re.I)
+_LOOKUP_NOISE = re.compile(r"[^0-9a-z\u4e00-\u9fff]+")
+
+
+def parse_lookup_query(text: Any) -> Dict[str, str]:
+    """把 `https://doi.org/…`、裸 DOI、`PMID:123`、纯数字 PMID、标题统一成三元组。"""
+    raw = str(text or "").strip().strip("\"'“”‘’")
+    raw = re.sub(r"\s+", " ", raw).strip()
+    if not raw:
+        return {"kind": "empty", "value": "", "raw": ""}
+    matched = _LOOKUP_DOI.match(_LOOKUP_DOI_URL.sub("", raw).rstrip(".,;)]}>"))
+    if matched:
+        return {"kind": "doi", "value": normalize_doi(matched.group(1)), "raw": raw}
+    matched = _LOOKUP_PMID.match(raw)
+    if matched:
+        return {"kind": "pmid", "value": matched.group(1), "raw": raw}
+    title = _LOOKUP_TITLE_PREFIX.sub("", raw).strip().rstrip("。.")
+    return {"kind": "title", "value": re.sub(r"\s+", " ", title), "raw": raw}
+
+
+def _match_tokens(text: Any) -> List[str]:
+    low = unicodedata.normalize("NFKC", str(text or "")).lower()
+    return [token for token in _LOOKUP_NOISE.sub(" ", low).split() if token]
+
+
+def title_similarity(query: Any, candidate: Any) -> float:
+    """`0.6 * SequenceMatcher + 0.4 * token_jaccard`，均基于去标点归一化标题。"""
+    left, right = " ".join(_match_tokens(query)), " ".join(_match_tokens(candidate))
+    if not left or not right:
+        return 0.0
+    ratio = SequenceMatcher(None, left, right).ratio()
+    a, b = set(left.split()), set(right.split())
+    jaccard = len(a & b) / float(len(a | b) or 1)
+    return round(0.6 * ratio + 0.4 * jaccard, 4)
+
+
+def match_label(kind: str, score: float) -> str:
+    if kind in ("doi", "pmid"):
+        return "精确匹配"
+    if score >= 0.85:
+        return "精确匹配"
+    return "高相似" if score >= 0.60 else "低相似/未精确命中"
+
+
+def _lookup_store(storage: Any) -> Any:
+    """显式传入优先；否则只认已初始化的单例（测试不会落盘）。"""
+    if storage is not None:
+        return storage
+    try:
+        from core.storage import peek_storage
+
+        return peek_storage()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _candidate_from_row(row: Dict[str, Any]) -> PaperCandidate:
+    """SQLite 行 → PaperCandidate（补齐 paper_key 作为 internal_id）。"""
+    from core.storage import make_paper_key
+
+    authors: List[str] = []
+    try:
+        authors = [str(a) for a in json.loads(row.get("authors_json") or "[]") if str(a).strip()]
+    except (TypeError, ValueError):
+        authors = []
+    candidate = PaperCandidate(
+        title=str(row.get("title") or ""), abstract=str(row.get("abstract") or ""),
+        year=row.get("year"), authors=authors, journal=(row.get("journal") or None),
+        doi=normalize_doi(row.get("doi")) or None, source=str(row.get("source") or "local"),
+        landing_url=str(row.get("landing_url") or ""), oa_pdf_url=(row.get("oa_pdf_url") or None),
+        cited_by_count=int(row.get("cited_by_count") or 0))
+    candidate.internal_id = make_paper_key(candidate)
+    return candidate
+
+
+def _local_lookup_rows(kind: str, value: str, store: Any, limit: int) -> List[Dict[str, Any]]:
+    """本地优先：DOI 走主键精确匹配，标题走 FTS5 候选（PMID 无本地列，直接走远程）。"""
+    if store is None:
+        return []
+    try:
+        if kind == "doi":
+            return list(store.get_papers([f"doi:{value}"]).values())
+        if kind == "title":
+            return list(store.search_local_fts(value, limit=max(limit * 3, 10)) or [])
+    except Exception as exc:  # noqa: BLE001 —— 本地库只读/锁表时静默降级
+        logger.warning("[storage] 精准直查本地库降级：%s", exc)
+    return []
+
+
+async def _lookup_openalex(client: httpx.AsyncClient, kind: str, value: str, email: str,
+                           diag: Diagnostics, limit: int) -> List[PaperCandidate]:
+    oa = OpenAlexRetriever(email)
+    params = ({"filter": f"doi:{value}", "per-page": 1} if kind == "doi"
+              else {"search": value, "per-page": max(1, limit)})
+    label = "OpenAlex 精准直查（DOI）" if kind == "doi" else "OpenAlex 精准直查（标题）"
+    data, rec = await oa._get(client, "/works", params, diag=diag,
+                              route="lookup_openalex", label=label)
+    works = data.get("results") or []
+    rec.returned = len(works)
+    return [parse_openalex_work(work) for work in works]
+
+
+async def _lookup_pubmed(client: httpx.AsyncClient, kind: str, value: str,
+                         diag: Diagnostics, limit: int) -> List[PaperCandidate]:
+    pmid = PubMedRetriever(retmax=max(1, limit))
+    term = f"{value}[uid]" if kind == "pmid" else f"{value}[Title]"
+    return await pmid.search(client, term, diag=diag)
+
+
+async def _remote_lookup(kind: str, value: str, email: str, pubmed_enabled: bool,
+                         diag: Diagnostics, limit: int) -> List[PaperCandidate]:
+    """OpenAlex + PubMed 并发；单路失败只记诊断，另一路照常返回。"""
+    tasks = []
+    async with httpx.AsyncClient(follow_redirects=True) as client:
+        tasks.append(_lookup_openalex(client, kind, value, email, diag, limit))
+        if pubmed_enabled:
+            tasks.append(_lookup_pubmed(client, kind, value, diag, limit))
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    out: List[PaperCandidate] = []
+    for result in results:
+        if isinstance(result, BaseException):
+            diag.note(f"精准直查单路降级：{type(result).__name__}")
+            continue
+        out.extend(result)
+    return out
+
+
+def _lookup_diag(diag: Diagnostics, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = {"routes": diag.as_list(), "notes": list(diag.notes),
+               "llm_calls": 0, "embed_calls": 0}
+    payload.update(extra or {})
+    return payload
+
+
+async def lookup_paper_exact(query: str, storage: Any = None, limit: int = 5,
+                             force_online: bool = False,
+                             diagnostics: Optional[Diagnostics] = None,
+                             email: str = "", pubmed_enabled: bool = True,
+                             enrich_pdf: bool = True) -> Dict[str, Any]:
+    """单篇精准直查：本地命中即返回，否则并发查 OpenAlex / PubMed，按相似度门禁排序。"""
+    from core.storage import make_paper_key
+
+    limit = max(1, min(int(limit or 5), LOOKUP_MAX_LIMIT))
+    diag = diagnostics if diagnostics is not None else Diagnostics()
+    if not diag.notes:
+        diag.note("精准直查：纯规则 + 学术 API，0 次大模型调用")
+    parsed = parse_lookup_query(query)
+    kind, value = parsed["kind"], parsed["value"]
+    if kind == "empty":
+        return dict(query="", query_type="empty", normalized="", exact_hit=False, best_score=0.0,
+                    candidates=[], message="请输入 DOI / PMID / 论文标题",
+                    diagnostics=_lookup_diag(diag))
+
+    store = _lookup_store(storage)
+    local_rows = _local_lookup_rows(kind, value, store, limit)
+    candidates: List[PaperCandidate] = [_candidate_from_row(row) for row in local_rows]
+    local_best = (1.0 if kind == "doi" else
+                  max((title_similarity(value, c.title) for c in candidates), default=0.0))
+    used_remote = False
+    if force_online or not candidates or local_best < 0.85:
+        candidates.extend(await _remote_lookup(kind, value, email, pubmed_enabled, diag, limit))
+        used_remote = True
+
+    merged: Dict[str, Dict[str, Any]] = {}
+    for candidate in candidates:
+        key = make_paper_key(candidate) or f"title:{candidate.title}"
+        score = 1.0 if kind in ("doi", "pmid") else title_similarity(value, candidate.title)
+        item = dict(candidate.model_dump(), paper_key=key, match_score=score,
+                    match_label=match_label(kind, score))
+        if key not in merged or score > merged[key]["match_score"]:
+            merged[key] = item
+    ranked = sorted(merged.values(), key=lambda row: -row["match_score"])[:limit]
+    best = float(ranked[0]["match_score"]) if ranked else 0.0
+    exact = bool(ranked) and (kind in ("doi", "pmid") or best >= 0.85)
+    for item in ranked:
+        item["exact_hit"] = bool(kind in ("doi", "pmid")) or item["match_score"] >= 0.85
+
+    if enrich_pdf:  # 只对缺 PDF 的 Top 2 补 Unpaywall，控制请求数
+        async with httpx.AsyncClient(follow_redirects=True) as client:
+            for item in ranked[:2]:
+                if item.get("oa_pdf_url") or not item.get("doi"):
+                    continue
+                try:
+                    url = await _unpaywall_pdf(client, item["doi"], email, diag, 8.0)
+                except Exception:  # noqa: BLE001 —— 补链接失败不影响命中结果
+                    url = ""
+                if url:
+                    item["oa_pdf_url"] = url
+
+    if store is not None and ranked:  # 真实文献自动沉淀（失败只记诊断）
+        try:
+            store.upsert_papers([_candidate_from_row(item) for item in ranked])
+        except Exception as exc:  # noqa: BLE001
+            diag.note(f"精准直查入库已降级跳过（{type(exc).__name__}）")
+
+    return dict(query=parsed["raw"], query_type=kind, normalized=value,
+                exact_hit=exact, best_score=best, candidates=ranked,
+                local_hits=len(local_rows), used_remote=used_remote,
+                message="" if exact else "未找到完全匹配文献，以下为最接近候选，请核对",
+                diagnostics=_lookup_diag(diag, {"local_hits": len(local_rows),
+                                                "used_remote": used_remote}))
+
+
+async def lookup_papers_batch(queries: Sequence[str], storage: Any = None, limit: int = 3,
+                              diagnostics: Optional[Diagnostics] = None,
+                              email: str = "", pubmed_enabled: bool = True,
+                              max_items: int = LOOKUP_MAX_BATCH,
+                              enrich_pdf: bool = False) -> Dict[str, Any]:
+    """批量直查：硬上限 5 条（超出截断并记诊断），逐条串行以免打爆上游。"""
+    diag = diagnostics if diagnostics is not None else Diagnostics()
+    items = [str(q).strip() for q in (queries or []) if str(q or "").strip()]
+    truncated = 0
+    if len(items) > int(max_items):
+        truncated = len(items) - int(max_items)
+        items = items[:int(max_items)]
+        diag.note(f"批量直查单次上限 {max_items} 条，已截断 {truncated} 条")
+    results = [await lookup_paper_exact(item, storage=storage, limit=limit, diagnostics=diag,
+                                        email=email, pubmed_enabled=pubmed_enabled,
+                                        enrich_pdf=enrich_pdf)
+               for item in items]
+    return dict(count=len(results), truncated=truncated, queries=results,
+                diagnostics=_lookup_diag(diag, {"truncated": truncated}))

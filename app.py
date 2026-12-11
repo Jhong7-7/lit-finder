@@ -74,6 +74,7 @@ from schemas import (  # noqa: E402
     PERSPECTIVES,
     OutlineSection,
     PaperEvaluation,
+    ResultRow,
     TopicOutlinePlan,
     get_preset,
     normalize_language,
@@ -87,7 +88,7 @@ CONFIG_FILE = BASE / "engine_config.json"
 
 # 会话状态版本：改动 SearchPlan / ResultRow 结构时必须 +1，
 # 否则旧会话里的旧类实例会让新代码直接抛 AttributeError。
-APP_STATE_VERSION = "2026-12-11.11"
+APP_STATE_VERSION = "2026-12-11.12"
 # 版本不一致时需要丢弃的状态键（含控件键，避免旧输入串到新流程）
 _VERSIONED_KEYS = (
     "plan", "bundle", "ranking", "rows", "eval_cache", "feedback", "last_counts",
@@ -108,6 +109,8 @@ _VERSIONED_KEYS = (
     "deep_extract_result", "deep_extract_note", "pdf_uploads", "pdf_pick",
     # M4：共识/冲突雷达与草稿引文体检
     "conflict_radar", "factcheck_result", "draft_seed", "draft_outline",
+    # v1.6.1：精准查单篇
+    "lookup_result", "lookup_note",
 )
 
 
@@ -164,16 +167,20 @@ def _s2_core_query(plan: Any, query: str, max_words: int = 5) -> str:
 # --------------------------------------------------------------------------- #
 # 配置（Embedding 与 LLM 完全解耦）
 # --------------------------------------------------------------------------- #
-def read_config() -> Dict[str, object]:
+def read_config(engine_cfg: Any = None) -> Dict[str, object]:
+    """环境变量 + 引擎配置合成运行时配置；**密钥只从环境变量读，绝不落 engine_config.json**。"""
+    emb_cfg_model = str(getattr(engine_cfg, "embedding_model", "") or "").strip()
+    emb_cfg_base = str(getattr(engine_cfg, "embedding_api_base", "") or "").strip().rstrip("/")
     return {
         "llm_key": os.getenv("LLM_API_KEY", "").strip(),
         "llm_base": os.getenv("LLM_BASE_URL", "https://api.deepseek.com").strip(),
         "llm_model": os.getenv("LLM_MODEL", "deepseek-chat").strip(),
         "structured": os.getenv("LLM_STRUCTURED_MODE", "json_object").strip(),
         "temperature": float(os.getenv("LLM_TEMPERATURE", "0") or "0"),
-        "emb_model": os.getenv("EMBEDDING_MODEL", "local-hash-v1").strip(),
-        "emb_base": os.getenv("EMBEDDING_BASE_URL", "").strip(),
-        "emb_key": os.getenv("EMBEDDING_API_KEY", "").strip(),
+        "emb_model": (emb_cfg_model or os.getenv("EMBEDDING_MODEL", "local-hash-v1")).strip(),
+        "emb_base": (emb_cfg_base or os.getenv("EMBEDDING_API_BASE", "")
+                     or os.getenv("EMBEDDING_BASE_URL", "")).strip().rstrip("/"),
+        "emb_key": (os.getenv("EMBEDDING_API_KEY", "") or os.getenv("LLM_API_KEY", "")).strip(),
         "emb_force": os.getenv("EMBEDDING_FORCE_LOCAL", "0") == "1",
         "email": os.getenv("OPENALEX_EMAIL", "anonymous@example.com").strip(),
         "s2_key": os.getenv("S2_API_KEY", "").strip(),
@@ -199,6 +206,7 @@ def make_embedder(cfg: Dict[str, object]) -> Embedder:
         api_key=str(cfg["emb_key"]),
         base_url=str(cfg["emb_base"]),
         force_local=bool(cfg["emb_force"]),
+        storage=storage,  # embedding_cache 命中即 0 远程请求
     )
 
 
@@ -644,7 +652,8 @@ def render_conflict_radar_block(rows: List[Any], selected_ids: Optional[set], ke
     if result.get("consensus_points"):
         st.markdown("**学界共识**")
         st.dataframe(pd.DataFrame([
-            {"共识结论": point["claim"], "强度": point["strength"],
+            {"共识结论": point["claim"], "证据强度": point["strength"],
+             "异质性警示": point.get("heterogeneity_note") or "研究口径基本一致",
              "支撑文献": "、".join(f"[{r}]" for r in point["supporting_refs"]),
              "依据": point.get("summary") or "—"}
             for point in result["consensus_points"]]), hide_index=True, width="stretch")
@@ -738,6 +747,10 @@ def render_factcheck_block(rows: List[Any], selected_ids: Optional[set], key_pre
                 for item in group.get("items") or []:
                     icon = icons.get(str(item.get("verdict")), "•")
                     st.markdown(f"- {icon} [{item['ref_num']}] **{item['verdict']}**　{item.get('reason') or ''}")
+                    if item.get("supported_part"):
+                        st.caption(f"✅ 原文支持片段：{item['supported_part']}")
+                    if item.get("unsupported_part"):
+                        st.caption(f"⚠️ 过度推断/超范围片段：{item['unsupported_part']}")
                     if item.get("quote_text"):
                         st.caption(f"原文（`{item['evidence_ref']}` · 第 {item.get('page_num')} 页 · "
                                    f"{item.get('section')}）：{str(item['quote_text'])[:220]}")
@@ -749,6 +762,110 @@ def render_factcheck_block(rows: List[Any], selected_ids: Optional[set], key_pre
             st.download_button("⬇️ 下载体检报告 (.md)", data=str(report["markdown"]).encode("utf-8"),
                                file_name="lit_finder_factcheck.md", mime="text/markdown",
                                key=f"dl_factcheck_{key_prefix}")
+
+
+
+def render_lookup_tab() -> None:
+    """v1.6.1：精准查单篇。DOI / PMID / 标题直查，全程 0 次大模型调用。"""
+    st.caption(
+        "输入 DOI、`https://doi.org/...` 链接、PMID（`PMID:12345678` 或纯数字）或论文标题，"
+        "一行一条（最多 5 条）。本地库命中直接返回；未命中并发查 OpenAlex + PubMed，"
+        "标题按归一化相似度打分，< 0.60 会醒目提示「未精确命中」。全程 0 LLM 调用。"
+    )
+    raw_queries = st.text_area(
+        "查询列表（一行一条）", key="lookup_input", height=120,
+        placeholder="例：\n10.1038/nature12373\nPMID:31641003\nNanodiamond thermometry in living cells",
+    )
+    lc, bc = st.columns([1, 3])
+    with lc:
+        limit_pick = st.slider("每条返回候选数", 1, 10, 5, key="lookup_limit")
+    with bc:
+        clicked = st.button("🔎 精准直查", key="btn_lookup", width="stretch")
+    if clicked:
+        queries = [line.strip() for line in str(raw_queries or "").splitlines() if line.strip()]
+        if not queries:
+            st.warning("请先输入至少一条 DOI / PMID / 标题。")
+        else:
+            diag_lk: Dict[str, Any] = {"warnings": []}
+            try:
+                with st.spinner("本地库 → OpenAlex + PubMed 并发直查（0 LLM）…"):
+                    result_lk = asyncio.run(rv.lookup_papers_batch(
+                        queries, storage=storage, limit=int(limit_pick), diagnostics=diag_lk,
+                        email=str(cfg.get("email") or ""), pubmed_enabled=bool(ec.enable_pubmed),
+                        enrich_pdf=True))
+            except Exception as exc:  # noqa: BLE001 - UI 兜底
+                st.session_state["lookup_result"] = None
+                st.error(f"精准直查失败：{type(exc).__name__}: {exc}")
+            else:
+                st.session_state["lookup_result"] = result_lk
+
+    report_lk = st.session_state.get("lookup_result")
+    if not report_lk:
+        return
+    if int(report_lk.get("truncated") or 0):
+        st.warning(f"单批上限 5 条，已截断 {report_lk['truncated']} 条。")
+    diag_lk = report_lk.get("diagnostics") or {}
+    st.caption(f"本次直查 0 次大模型调用 ｜ 远程检索 {'已用' if report_lk.get('used_remote') or diag_lk.get('used_remote') else '未用（本地命中）'}")
+    for query_result in report_lk.get("queries") or []:
+        st.markdown(f"#### 查询：`{str(query_result.get('query'))[:80]}`")
+        if not query_result.get("exact_hit"):
+            st.warning(str(query_result.get("message") or "未找到完全匹配文献，请核对候选。"))
+        for num, cand in enumerate(query_result.get("candidates") or [], 1):
+            score = float(cand.get("match_score") or 0)
+            badge = "🟢" if str(cand.get("match_label")) == "精确匹配" else (
+                "🟡" if str(cand.get("match_label")) == "高相似" else "⚪")
+            title = str(cand.get("title") or "")
+            meta_bits = [str(cand.get("year") or "年份未知")]
+            if cand.get("journal"):
+                meta_bits.append(str(cand["journal"]))
+            if cand.get("authors"):
+                meta_bits.append("、".join(cand["authors"][:3]) + (" 等" if len(cand["authors"]) > 3 else ""))
+            meta_bits.append(f"被引 {int(cand.get('cited_by_count') or 0)}")
+            with st.container(border=True):
+                st.markdown(f"{badge} **{num}. {title or '（无标题）'}**　·　匹配度 `{score:.2f}` {cand.get('match_label') or ''}")
+                st.caption(" · ".join(meta_bits))
+                links = []
+                if cand.get("doi"):
+                    links.append(f"[DOI:{cand['doi']}](https://doi.org/{cand['doi']})")
+                if cand.get("landing_url"):
+                    links.append("[原文页面](" + str(cand["landing_url"]) + ")")
+                if cand.get("oa_pdf_url"):
+                    links.append("[📄 OA PDF 直链](" + str(cand["oa_pdf_url"]) + ")")
+                if links:
+                    st.markdown("　".join(links))
+                with st.expander("摘要", expanded=False):
+                    st.write(str(cand.get("abstract") or "（无摘要）"))
+                row_cls = ResultRow(
+                    internal_id=str(cand.get("paper_key") or ""),
+                    title=title, year=cand.get("year"), journal=cand.get("journal"),
+                    authors=list(cand.get("authors") or []), source=str(cand.get("source") or "lookup"),
+                    doi=str(cand.get("doi") or "") or None,
+                    landing_url=str(cand.get("landing_url") or ""),
+                    oa_pdf_url=str(cand.get("oa_pdf_url") or "") or None,
+                )
+                btn1, btn2, btn3, btn4 = st.columns(4)
+                if btn1.button("➕ 加入 Step 3 工作台", key=f"lk_add_{num}_{abs(hash(title)) % 99999}"):
+                    rows_now = list(st.session_state.get("rows") or [])
+                    if any(getattr(r, "internal_id", "") == row_cls.internal_id for r in rows_now):
+                        btn1.caption("已在工作台中，无需重复添加。")
+                    else:
+                        rows_now.append(row_cls)
+                        st.session_state["rows"] = rows_now
+                        btn1.success("已加入 Step 3 工作台（未精排列留空，可参与滚雪球 / 全文抽表 / 雷达 / 体检）。")
+                if btn2.button("🌱 设为种子以文找文", key=f"lk_seed_{num}_{abs(hash(title)) % 99999}"):
+                    if cand.get("doi"):
+                        st.session_state["seed_doi_in"] = str(cand["doi"])
+                    else:
+                        st.session_state["seed_title_in"] = title
+                    st.session_state["submitted_doi"] = str(cand.get("doi") or "")
+                    st.session_state["submitted_title"] = title
+                    st.toast("已设为种子：切到「输入 DOI / 标题」标签页发起相似扩搜。")
+                with btn3:
+                    st.caption("**GB/T 7714**")
+                    st.code(gbt7714_entry(row_cls, num), language=None)
+                with btn4:
+                    st.caption("**APA 7**")
+                    st.code(apa_entry(row_cls, num), language=None)
 
 
 def init_state() -> None:
@@ -921,8 +1038,8 @@ def drain_ai_pending(manager: ConfigManager, cfg_now: Dict[str, object]) -> None
 
 
 init_state()
-cfg = read_config()
 ec_manager = get_config_manager()
+cfg = read_config(ec_manager.config)
 drain_ai_pending(ec_manager, cfg)
 ec: EngineConfig = ec_manager.config
 storage = open_local_storage()
@@ -1048,7 +1165,7 @@ with st.sidebar:
     if embedder.mode == "local":
         st.info(
             "Embedding：本地离线哈希向量。\n\n"
-            "DeepSeek 官方无 /embeddings 端点，请保持 EMBEDDING_BASE_URL / EMBEDDING_API_KEY 留空；"
+            "未配置语义 Embedding：当前为本地哈希向量。可在 .env 配 EMBEDDING_API_BASE / EMBEDDING_API_KEY / EMBEDDING_MODEL 启用；"
             "若另有兼容 embedding 服务，在 .env 中单独配置即可提升语义召回质量。"
         )
     else:
@@ -1070,6 +1187,8 @@ with st.sidebar:
             lc2.metric("👎 屏蔽", int(stats_local["disliked_count"]))
             lc1.metric("已解析全文", int(stats_local.get("fulltext_papers_count", 0)))
             lc2.metric("表格数", int(stats_local.get("tables_count", 0)))
+            lc1.metric("向量缓存", int(stats_local.get("embedding_cache_count", 0)))
+            lc2.metric("图谱缓存", int(stats_local.get("oa_graph_count", 0)))
             st.caption(f"库体积 {stats_local['db_size_kb']} KB ｜ {storage.db_path}")
 
             local_q = st.text_input(
@@ -1097,10 +1216,11 @@ with st.sidebar:
                     st.markdown(f"- [{title}]({link})" if link else f"- {title}")
                     st.caption(meta or item.get("snippet") or "")
 
-            if st.button("清理 LLM 缓存", key="btn_clear_cache"):
+            if st.button("清理缓存（LLM + 向量）", key="btn_clear_cache"):
                 try:
-                    removed = storage.clear_llm_cache()
-                    st.success(f"已清理 {removed} 条缓存（文献与 👍/👎 保留）")
+                    cleared = storage.clear_all_caches()
+                    st.success(f"已清理 LLM {cleared.get('llm_cache', 0)} 条、"
+                               f"向量 {cleared.get('embedding_cache', 0)} 条（文献与 👍/👎 保留）")
                     stats_local = storage.get_stats()
                 except Exception as exc:  # noqa: BLE001
                     st.warning(f"清理失败：{type(exc).__name__}")
@@ -1116,8 +1236,8 @@ with st.sidebar:
 # --------------------------------------------------------------------------- #
 st.header("Step 1 · 种子与需求")
 
-tab_file, tab_meta, tab_topic = st.tabs(
-    ["📄 上传文献文件", "🔍 输入 DOI / 标题", "🎯 主题 / 大纲配文献"]
+tab_file, tab_lookup, tab_meta, tab_topic = st.tabs(
+    ["📄 上传文献文件", "🔎 精准查单篇（0 LLM）", "🔍 输入 DOI / 标题", "🎯 主题 / 大纲配文献"]
 )
 with tab_file:
     upload = st.file_uploader(
@@ -1152,6 +1272,9 @@ with tab_file:
                 st.success(parsed_doc.status_line())
                 for warning in parsed_doc.warnings:
                     st.caption(f"ℹ️ {warning}")
+
+with tab_lookup:
+    render_lookup_tab()
 
 with tab_meta:
     c1, c2 = st.columns(2)

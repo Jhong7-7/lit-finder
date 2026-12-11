@@ -317,9 +317,9 @@ def build_conflict_radar_markdown(result: Dict[str, Any]) -> str:
     ]
     points = result.get("consensus_points") or []
     if points:
-        lines += ["| 共识结论 | 强度 | 支撑文献 | 依据 |", "| --- | --- | --- | --- |"]
-        lines += [f"| {p.get('claim')} | {p.get('strength')} | {_refs_text(p.get('supporting_refs'))} | "
-                  f"{p.get('summary')} |" for p in points]
+        lines += ["| 共识结论 | 证据强度 | 异质性警示 | 支撑文献 | 依据 |", "| --- | --- | --- | --- | --- |"]
+        lines += [f"| {p.get('claim')} | {p.get('strength')} | {p.get('heterogeneity_note') or '研究口径基本一致'} | "
+                  f"{_refs_text(p.get('supporting_refs'))} | {p.get('summary')} |" for p in points]
     else:
         lines.append("_未提炼出可靠共识。_")
     conflicts = result.get("conflict_points") or []
@@ -359,6 +359,10 @@ def build_factcheck_markdown(result: Dict[str, Any]) -> str:
             continue
         for item in claim.get("items") or []:
             lines.append(f"- 引用 [{item.get('ref_num')}] → **{item.get('verdict')}**　{item.get('reason')}")
+            if item.get("supported_part"):
+                lines.append(f"  - ✅ 原文支持片段：{item['supported_part']}")
+            if item.get("unsupported_part"):
+                lines.append(f"  - ⚠️ 过度推断/超范围片段：{item['unsupported_part']}")
             if item.get("quote_text"):
                 quote = str(item["quote_text"]).replace("\n", " ")[:160]
                 lines.append(f"  - 原文（`{item['evidence_ref']}` · 第 {item.get('page_num')} 页 · "

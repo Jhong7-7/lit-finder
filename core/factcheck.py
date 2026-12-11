@@ -21,7 +21,7 @@ import json
 import re
 from typing import Any, Dict, List, Optional, Sequence
 
-from core.analyzer import MAX_CLAIMS, OVERFLOW, VERDICTS, _clip, _diag, _entry, _norm_papers
+from core.analyzer import CACHE_SALT, MAX_CLAIMS, OVERFLOW, VERDICTS, _clip, _diag, _entry, _norm_papers
 from core.local_rag import retrieve_evidence_bundle
 from exporters import build_factcheck_markdown
 from ranker import _scrub_urls
@@ -29,8 +29,9 @@ from ranker import _scrub_urls
 FACTCHECK_SYSTEM = """你是严格的引文核查员，逐条判断草稿论断是否被所引文献证据支持，禁止引入外部知识。
 规则：1) 每条输入 (claim_id, ref_num) 必须输出一个对象，claim_id 与 ref_num 原样回填；2) verdict 仅「完全支持」/「部分支持/过度推断」/「与原文矛盾」/「证据不足」；
 3) evidence_ref 只能从该条 evidence / tables 的 ref 标签原样复制（如 p4#2 / T1 / abstract#1），找不到填空串，绝不编造坐标；
-4) 非「完全支持」必须给 suggestion；5) 不得输出链接或 DOI。
-严格输出 JSON：{"items": [{"claim_id": "...", "ref_num": 1, "verdict": "...", "reason": "...", "evidence_ref": "...", "suggestion": "..."}]}"""
+4) supported_part 填原文**明确支持**的具体事实片段（≤60字），unsupported_part 填草稿中**超出原文/过度推断/与原文矛盾**的片段（≤60字）；「完全支持」时 unsupported_part 必须为空串；
+5) 非「完全支持」必须给 suggestion；6) 不得输出链接或 DOI。
+严格输出 JSON：{"items": [{"claim_id": "...", "ref_num": 1, "verdict": "...", "reason": "...", "evidence_ref": "...", "supported_part": "...", "unsupported_part": "...", "suggestion": "..."}]}"""
 
 _CITE_RE = re.compile(r"\[\s*(\d+(?:\s*[-–—~]\s*\d+)?(?:\s*[,，、]\s*\d+(?:\s*[-–—~]\s*\d+)?)*)\s*\]")
 _RANGE_RE = re.compile(r"^(\d+)\s*[-–—~]\s*(\d+)$")
@@ -93,8 +94,11 @@ def _deterministic_verdict(sentence: str, evidence: List[Dict[str, Any]]) -> Dic
         verdict, reason = "部分支持/过度推断", f"论断关键词与原文重合度仅 {ratio:.0%}"
     else:
         verdict, reason = "证据不足", f"原文几乎未覆盖论断关键词（重合度 {ratio:.0%}），无法判定支持"
+    supported = sentence if verdict == "完全支持" else ""
     return dict(verdict=verdict, reason=reason,
                 evidence_ref=str(evidence[0].get("ref") or "") if evidence else "",
+                supported_part=supported,
+                unsupported_part="" if verdict == "完全支持" else sentence,
                 suggestion="" if verdict == "完全支持" else "补充或替换为直接支持该论断的原文表述")
 
 
@@ -148,7 +152,7 @@ async def check_draft_citations(draft_text: str, ref_papers: Sequence[Any], stor
                             [[c["ref"], _clip(c["text"], 12)] for c in pair["evidence"]["chunks"]],
                             [[t["ref"], _clip(t["markdown"], 12)] for t in pair["evidence"]["tables"]]]
                            for pair in pairs])
-    cache_key = make_cache_key("draft_factcheck", "|".join(
+    cache_key = make_cache_key(f"draft_factcheck:{CACHE_SALT}", "|".join(
         f"{pair['claim']['claim_id']}@{pair['ref_num']}" for pair in pairs) or "-", context,
         model_name, float(getattr(llm, "temperature", 0.0) or 0.0))
     judgments: Dict[tuple, Dict[str, Any]] = {}
@@ -207,12 +211,18 @@ async def check_draft_citations(draft_text: str, ref_papers: Sequence[Any], stor
             diag["verified_refs"] += 1
         verdict = str(raw.get("verdict") or "").strip()
         reason = str(raw.get("reason") or "").strip() or ("" if raw else "模型未返回该条判定，按证据不足处理")
+        verdict = verdict if verdict in VERDICTS else "证据不足"
+        supported = str(raw.get("supported_part") or "").strip()
+        unsupported = str(raw.get("unsupported_part") or "").strip()
+        if verdict == "完全支持":  # 代码硬归一：完全支持不允许留「超范围片段」
+            unsupported = ""
         grouped.setdefault(claim["claim_id"], []).append(dict(
             **_entry(papers[num - 1], num), claim_id=claim["claim_id"], sentence=claim["sentence"],
-            ref_num=num, verdict=verdict if verdict in VERDICTS else "证据不足",
+            ref_num=num, verdict=verdict,
             reason=reason, evidence_ref=ref, verified=bool(hit),
             quote_text=str((hit or {}).get("text") or ""), section=str((hit or {}).get("section") or ""),
             page_num=int((hit or {}).get("page_num") or 0), source_type=pair["evidence"]["source_type"],
+            supported_part=supported, unsupported_part=unsupported,
             suggestion=str(raw.get("suggestion") or "").strip()))
 
     graded: List[Dict[str, Any]] = []
@@ -223,6 +233,7 @@ async def check_draft_citations(draft_text: str, ref_papers: Sequence[Any], stor
                      verdict=OVERFLOW, reason=f"参考文献只有 {total} 篇，编号 [{num}] 不存在",
                      evidence_ref="", verified=False, quote_text="", page_num=0, section="",
                      source_type="none", title="", year=None, doi="", landing_url="",
+                     supported_part="", unsupported_part=claim["sentence"],
                      suggestion=f"把 [{num}] 改成 1..{total} 内的真实编号，或补齐参考文献")
                 for num in claim["overflow_refs"]]
         graded.append(dict(claim_id=claim["claim_id"], sentence=claim["sentence"], items=own,

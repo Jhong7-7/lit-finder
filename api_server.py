@@ -57,12 +57,19 @@ from ranker import (  # noqa: E402
     generate_topic_outline,
     rank_and_assign_sections,
 )
-from retrievers import Diagnostics, mask_secrets, retrieve_all, retrieve_by_outline  # noqa: E402
+from retrievers import (  # noqa: E402
+    Diagnostics,
+    lookup_paper_exact,
+    lookup_papers_batch,
+    mask_secrets,
+    retrieve_all,
+    retrieve_by_outline,
+)
 from schemas import OutlineSection, TopicOutlinePlan  # noqa: E402
 
 logger = logging.getLogger("lit-finder.api")
 
-API_VERSION = "1.6"
+API_VERSION = "1.7"
 
 # 配置落盘文件与 Streamlit 共用：改动一次，两边下次启动都拿到同一份非敏感配置
 CONFIG_FILE = BASE / "engine_config.json"
@@ -76,15 +83,18 @@ LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost", "testclient", ""}
 # 运行环境（与 app.py 的 read_config 保持同一套键名）
 # --------------------------------------------------------------------------- #
 def read_env() -> Dict[str, object]:
+    emb_cfg_model = str(getattr(manager.config, "embedding_model", "") or "").strip()
+    emb_cfg_base = str(getattr(manager.config, "embedding_api_base", "") or "").strip().rstrip("/")
     return {
         "llm_key": os.getenv("LLM_API_KEY", "").strip(),
         "llm_base": os.getenv("LLM_BASE_URL", "https://api.deepseek.com").strip(),
         "llm_model": os.getenv("LLM_MODEL", "deepseek-chat").strip(),
         "structured": os.getenv("LLM_STRUCTURED_MODE", "json_object").strip(),
         "temperature": float(os.getenv("LLM_TEMPERATURE", "0") or "0"),
-        "emb_model": os.getenv("EMBEDDING_MODEL", "local-hash-v1").strip(),
-        "emb_base": os.getenv("EMBEDDING_BASE_URL", "").strip(),
-        "emb_key": os.getenv("EMBEDDING_API_KEY", "").strip(),
+        "emb_model": (emb_cfg_model or os.getenv("EMBEDDING_MODEL", "local-hash-v1")).strip(),
+        "emb_base": (emb_cfg_base or os.getenv("EMBEDDING_API_BASE", "")
+                     or os.getenv("EMBEDDING_BASE_URL", "")).strip().rstrip("/"),
+        "emb_key": (os.getenv("EMBEDDING_API_KEY", "") or os.getenv("LLM_API_KEY", "")).strip(),
         "emb_force": os.getenv("EMBEDDING_FORCE_LOCAL", "0") == "1",
         "email": os.getenv("OPENALEX_EMAIL", "anonymous@example.com").strip(),
         "s2_key": os.getenv("S2_API_KEY", "").strip(),
@@ -104,11 +114,16 @@ def make_llm(cfg: Dict[str, object]):
 
 
 def make_embedder(cfg: Dict[str, object]) -> Embedder:
+    try:
+        store = get_storage()
+    except Exception:  # noqa: BLE001 - 库不可用时 Embedder 自动退化为无缓存模式
+        store = None
     return Embedder(
         model=str(cfg["emb_model"]),
         api_key=str(cfg["emb_key"]),
         base_url=str(cfg["emb_base"]),
         force_local=bool(cfg["emb_force"]),
+        storage=store,
     )
 
 
@@ -207,6 +222,15 @@ class FactCheckRequest(BaseModel):
     paper_keys: List[str] = Field(default_factory=list)
     dois: List[str] = Field(default_factory=list)
     max_claims: int = Field(default=15, description="单次核验论断上限，硬保护 ≤15")
+
+
+class LookupRequest(BaseModel):
+    """精准查单篇入参：`query` 或 `queries` 至少一个；单批最多 5 条（0 次 LLM 调用）。"""
+
+    query: str = ""
+    queries: List[str] = Field(default_factory=list, description="批量：一行一条 DOI/PMID/标题")
+    limit: int = Field(default=5, ge=1, le=10, description="每条返回候选数")
+    force_online: bool = Field(default=False, description="跳过本地库直接查远端")
 
 
 class FulltextExtractRequest(BaseModel):
@@ -612,6 +636,46 @@ async def graph_snowball(body: SnowballRequest) -> Dict[str, Any]:
             detail=mask_secrets(f"滚雪球失败：{type(exc).__name__}: {exc}", secret_list(cfg)),
         ) from exc
     return {"ok": True, **result.model_dump(), "summary": snowball_caption(result)}
+
+
+@app.post("/search/lookup", dependencies=[Depends(require_auth)])
+async def search_lookup(body: LookupRequest) -> Dict[str, Any]:
+    """精准查单篇（v1.6.1）：DOI / PMID / 标题直查，严格 0 次 LLM 调用。"""
+    queries = [str(q).strip() for q in ([body.query] + list(body.queries)) if str(q or "").strip()]
+    if not queries:
+        raise HTTPException(status_code=400, detail="请提供 query 或 queries 之一")
+    _ensure_storage()
+    cfg = read_env()
+    try:
+        store = get_storage()
+    except StorageError as exc:
+        raise HTTPException(status_code=503, detail=f"本地库不可用：{exc}") from exc
+    diag = Diagnostics(secrets=secret_list(cfg))
+    try:
+        if len(queries) == 1:
+            result = await lookup_paper_exact(
+                queries[0], storage=store, limit=int(body.limit), force_online=bool(body.force_online),
+                diagnostics=diag, email=str(cfg.get("email") or ""),
+                pubmed_enabled=bool(manager.config.enable_pubmed), enrich_pdf=True)
+            result["mode"] = "single"
+        else:
+            result = await lookup_papers_batch(
+                queries, storage=store, limit=int(body.limit), diagnostics=diag,
+                email=str(cfg.get("email") or ""), pubmed_enabled=bool(manager.config.enable_pubmed),
+                enrich_pdf=True)
+            result["mode"] = "batch"
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 出口统一脱敏
+        logger.exception("精准直查失败")
+        raise HTTPException(
+            status_code=502, detail=mask_secrets(f"精准直查失败：{type(exc).__name__}: {exc}", secret_list(cfg)),
+        ) from exc
+    result["diagnostics"] = {**{k: v for k, v in (result.get("diagnostics") or {}).items()},
+                             "notes": [mask_secrets(str(n), secret_list(cfg))
+                                       for n in (diag.notes or [])]}
+    result["api_version"] = API_VERSION
+    return result
 
 
 @app.post("/fulltext/extract", dependencies=[Depends(require_auth)])

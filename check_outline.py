@@ -439,7 +439,7 @@ rk.rank_and_assign_sections = fake_rank
 rv.retrieve_by_outline = fake_retrieve
 try:
     at = new_app()
-    check("Step1 三个标签页", len(at.tabs) == 3, str(len(at.tabs)))
+    check("Step1 标签页不少于 3 个（v1.6.1 起为 4 个）", len(at.tabs) >= 3, str(len(at.tabs)))
 
     at.text_input(key="topic_in").input("纳米金刚石活细胞温度测量综述")
     at.button(key="btn_outline_plan").click().run()

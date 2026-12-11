@@ -6,20 +6,25 @@
 M2 增量：新增 `oa_graph_cache`（引文图谱边缓存），`schema_version` 平滑升到 "2"。
 M3 增量：新增 `paper_chunks` / `paper_chunks_fts` / `paper_tables`（全文切片与表格还原），
 `schema_version` 升到 "3"；M1/M2 全部表与接口保持不变。
+
+v1.6.1 增量：新增 `embedding_cache`（远程语义向量缓存，float32 BLOB，`schema_version` 升到 "4"）；
+本地哈希向量与降级结果**永不写入**此表，避免把 fallback 当成真模型输出复用。
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
 import threading
 import time
+from array import array
 from typing import Any, Dict, List, Optional, Sequence
 
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
 DEFAULT_DB_PATH = "data/litfinder.db"
 SECTIONS = ("abstract", "intro", "methods", "results", "discussion", "conclusion", "other")
 
@@ -53,6 +58,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS paper_chunks_fts USING fts5(
 CREATE TABLE IF NOT EXISTS paper_tables(table_id TEXT PRIMARY KEY, paper_key TEXT, table_ref TEXT,
   page_num INTEGER, caption TEXT, markdown TEXT, csv_text TEXT, updated_at TEXT);
 CREATE INDEX IF NOT EXISTS idx_tables_paper ON paper_tables(paper_key);
+CREATE TABLE IF NOT EXISTS embedding_cache(embed_key TEXT PRIMARY KEY, model_name TEXT NOT NULL,
+  dims INTEGER NOT NULL, vector_blob BLOB NOT NULL, updated_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_embedding_model ON embedding_cache(model_name);
 """
 # 已有值优先：ON CONFLICT 右联的裸列名是「库里旧值」，excluded 是「本次新值」。
 _UPSERT = """
@@ -104,6 +112,16 @@ def make_cache_key(task_type: str, paper_key: str, context_obj: Optional[dict],
                        "temperature": round(float(temperature or 0.0), 4)},
                       sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def make_embed_key(model_name: Any, text: Any) -> str:
+    """向量缓存键 = SHA-256(`model_name` + "::" + 归一化文本)。
+
+    归一化只做「去首尾空白 + 折叠连续空白」，不做小写或标点剥离 ——
+    语义模型的输入大小写可能影响向量，过度归一会让不同文本共享同一向量。
+    """
+    norm = re.sub(r"\s+", " ", str(text or "").strip())
+    return hashlib.sha256(f"{str(model_name or '')}::{norm}".encode("utf-8")).hexdigest()
 
 
 def _scrub(text: Any) -> str:
@@ -303,6 +321,71 @@ class LitStorage:
             cur = self._conn.execute("DELETE FROM llm_cache WHERE created_at < ?", (cutoff,))
             self._conn.commit()
             return int(cur.rowcount or 0)
+
+    # ------------------------------------------------------------------ #
+    # 语义向量缓存（v1.6.1）：float32 BLOB，比 JSON 省 4~5 倍空间
+    # ------------------------------------------------------------------ #
+    def get_embeddings_batch(self, embed_keys: Sequence[str]) -> Dict[str, List[float]]:
+        """按缓存键批量取向量；损坏/截断的 BLOB 直接跳过（当作未命中，下次重算）。"""
+        keys = [str(k).strip() for k in embed_keys or [] if str(k).strip()]
+        if not keys:
+            return {}
+        out: Dict[str, List[float]] = {}
+        with self._lock:
+            for start in range(0, len(keys), 300):
+                chunk = keys[start:start + 300]
+                marks = ",".join("?" * len(chunk))
+                for row in self._conn.execute(
+                        f"SELECT embed_key, vector_blob FROM embedding_cache WHERE embed_key IN ({marks})",
+                        chunk):
+                    blob = row["vector_blob"] or b""
+                    if not blob or len(blob) % 4:  # 4 字节 = 一个 float32
+                        continue
+                    vec = array("f")
+                    vec.frombytes(blob)
+                    out[str(row["embed_key"])] = [float(x) for x in vec]
+        return out
+
+    def upsert_embeddings_batch(self, items: Sequence[Dict[str, Any]]) -> int:
+        """批量写向量（幂等）；非有限浮点直接丢弃，绝不把 NaN/Inf 落盘。"""
+        rows = []
+        now = time.strftime(_TS, time.gmtime())
+        for item in items or []:
+            key = str(item.get("embed_key") or "").strip()
+            vector = item.get("vector") or []
+            if not key or not vector:
+                continue
+            floats = [float(x) for x in vector]
+            if any(not math.isfinite(x) for x in floats):
+                continue
+            blob = array("f", floats)
+            rows.append((key, str(item.get("model_name") or ""), len(blob), blob.tobytes(), now))
+        if not rows:
+            return 0
+        with self._lock:
+            try:
+                self._conn.executemany(
+                    "INSERT INTO embedding_cache(embed_key, model_name, dims, vector_blob, updated_at)"
+                    " VALUES(?, ?, ?, ?, ?) ON CONFLICT(embed_key) DO UPDATE SET"
+                    " model_name = excluded.model_name, dims = excluded.dims,"
+                    " vector_blob = excluded.vector_blob, updated_at = excluded.updated_at", rows)
+                self._conn.commit()
+            except sqlite3.Error as exc:
+                self._conn.rollback()
+                raise StorageError(f"写入 embedding_cache 失败：{exc}") from exc
+        return len(rows)
+
+    def clear_embedding_cache(self) -> int:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM embedding_cache")
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    def clear_all_caches(self) -> Dict[str, int]:
+        """清理按钮用：只清两类缓存，保留 papers / papers_fts / user_feedback。"""
+        return {"llm_cache": self.clear_llm_cache(),
+                "embedding_cache": self.clear_embedding_cache()}
+
 
     # ------------------------------------------------------------------ #
     # 引文图谱边缓存（M2）：同一批种子重复滚雪球时直接复用已拉取的引文边
@@ -576,6 +659,7 @@ class LitStorage:
             return {"papers_count": papers, "llm_cache_count": cached, "liked_count": accepted,
                     "disliked_count": rejected, "db_size_kb": size,
                     "oa_graph_count": self._scalar("SELECT COUNT(*) FROM oa_graph_cache"),
+                    "embedding_cache_count": self._scalar("SELECT COUNT(*) FROM embedding_cache"),
                     "fulltext_papers_count": self._scalar(
                         "SELECT COUNT(DISTINCT paper_key) FROM paper_chunks"),
                     "tables_count": self._scalar("SELECT COUNT(*) FROM paper_tables"),
