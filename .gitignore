@@ -1,0 +1,30 @@
+# 密钥与环境（绝对禁止上传，保留 .env.example）
+.env
+.env.*
+!.env.example
+
+# Python 虚拟环境与缓存
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# 本地测试文件、导出产物与交接临时文档
+*.pdf
+*.csv
+*.bib
+HANDOFF_*.md
+.DS_Store
+Thumbs.db
+
+# 本地产物：运行日志与冒烟报告（含真实邮箱、paperId 等请求痕迹，禁止入库）
+*.log
+smoke_*.json
+_probe*.py
+exports/
+
+# 编辑器
+.vscode/
+.idea/
+*.swp

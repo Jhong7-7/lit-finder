@@ -1,0 +1,343 @@
+"""数据模型与视角预设。
+
+强约束：真实网络地址（DOI 落地页、开放获取 PDF 地址）只保存在
+PaperCandidate 中，由代码层用 internal_id 索引；流向 LLM 的内容一律经过
+PaperCandidate.to_llm_payload() 白名单，不含任何 URL / DOI 字段。
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Dict, List, Optional, Sequence
+
+from pydantic import BaseModel, Field, field_validator
+
+NOT_MENTIONED = "摘要未提及"
+
+# 动态抽取列里自动附加的固定列：一句话说明该文献在指定方向上与样本的共通点/差异
+DIRECTION_COLUMN = "方向对标点"
+
+# 参考方向预设（Step 1 多选框）
+DIRECTION_PRESETS: List[Dict[str, str]] = [
+    {"label": "研究方法与模型", "en": "research methodology and modeling"},
+    {"label": "实验与队列设计", "en": "experimental and cohort design"},
+    {"label": "数据集与特征", "en": "datasets and features"},
+    {"label": "研究对象与场景", "en": "study subjects and application scenarios"},
+    {"label": "核心科学问题", "en": "core scientific question"},
+]
+DIRECTION_LABELS: List[str] = [d["label"] for d in DIRECTION_PRESETS]
+DIRECTION_EN: Dict[str, str] = {d["label"]: d["en"] for d in DIRECTION_PRESETS}
+
+# 偏「跨领域借鉴」的方向：命中这些时提高 OpenAlex 关键词/引文配额、降低 S2 相似推荐占比
+CROSS_DOMAIN_DIRECTIONS = {"研究方法与模型", "实验与队列设计", "数据集与特征"}
+
+
+def directions_to_en(labels: Sequence[str]) -> List[str]:
+    """把中文方向标签翻成英文短语（离线兜底与 HyDE 拼装用）。"""
+    out: List[str] = []
+    for label in labels or ():
+        key = str(label).strip()
+        if not key:
+            continue
+        out.append(DIRECTION_EN.get(key, key))
+    return out
+
+
+def with_direction_column(columns: Sequence[str], directions: Sequence[str]) -> List[str]:
+    """定向检索时自动附加固定的『方向对标点』列（去重后放到末尾）。"""
+    base = [c for c in (columns or ()) if str(c).strip() and c != DIRECTION_COLUMN]
+    if not directions:
+        return base
+    return base + [DIRECTION_COLUMN]
+
+# --------------------------------------------------------------------------- #
+# 语言代码归一化
+# --------------------------------------------------------------------------- #
+# 背景：LLM 实测会输出 "English" / "英文" 而不是 ISO-639-1 的 "en"，
+# 直接拼进 OpenAlex filter 会得到 0 条召回。这里统一收敛到两字母代码。
+LANGUAGE_ALIASES: Dict[str, str] = {
+    "en": "en", "eng": "en", "english": "en", "英文": "en", "英语": "en",
+    "zh": "zh", "zho": "zh", "chi": "zh", "chinese": "zh", "中文": "zh", "汉语": "zh",
+    "ja": "ja", "jpn": "ja", "japanese": "ja", "日文": "ja", "日语": "ja",
+    "de": "de", "deu": "de", "ger": "de", "german": "de", "德文": "de", "德语": "de",
+    "fr": "fr", "fra": "fr", "fre": "fr", "french": "fr", "法文": "fr", "法语": "fr",
+    "es": "es", "spa": "es", "spanish": "es", "西班牙语": "es", "西班牙文": "es",
+    "ko": "ko", "kor": "ko", "korean": "ko", "韩文": "ko", "韩语": "ko",
+    "ru": "ru", "rus": "ru", "russian": "ru", "俄文": "ru", "俄语": "ru",
+    "pt": "pt", "por": "pt", "portuguese": "pt", "葡萄牙语": "pt",
+    "it": "it", "ita": "it", "italian": "it", "意大利语": "it",
+}
+
+
+def normalize_language(value: Any) -> Optional[str]:
+    """任意语言写法 -> ISO-639-1 两字母代码。无法识别时返回 None（视为不启用过滤）。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    low = text.lower().replace("_", "-")
+    if low in LANGUAGE_ALIASES:
+        return LANGUAGE_ALIASES[low]
+    base = low.split("-")[0]
+    if base in LANGUAGE_ALIASES:
+        return LANGUAGE_ALIASES[base]
+    # 形如 "en (English)" / "英语/English"
+    for token in re.findall(r"[a-z]{2,}", low):
+        if token in LANGUAGE_ALIASES:
+            return LANGUAGE_ALIASES[token]
+    for token, code in LANGUAGE_ALIASES.items():
+        if token and token in low:
+            return code
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# 核心模型
+# --------------------------------------------------------------------------- #
+class SearchPlan(BaseModel):
+    """人工可编辑的检索计划。由 LLM 初稿生成，Step 2 由用户确认/修改。"""
+
+    perspective: str = "general"
+    seed_doi: Optional[str] = None
+    seed_title: str = ""
+    query: str = Field(description="用于 OpenAlex / S2 / PubMed 关键词召回的检索式")
+    keywords: List[str] = Field(default_factory=list, description="方法/数据维度的核心关键词")
+    hard_filters: Dict[str, object] = Field(default_factory=dict)
+    extraction_columns: List[str] = Field(default_factory=list)
+    rationale: str = ""
+    boolean_queries: List[str] = Field(default_factory=list, description="围绕保留轴生成的布尔式（供人工参考）")
+
+    # ↓↓↓ 指定「参考方向」的单轴对齐（空值 = 不做定向，退回整篇匹配）↓↓↓
+    reference_directions: List[str] = Field(
+        default_factory=list, description="用户指定的参考方向，如 ['研究方法与模型']"
+    )
+    anchor_focus: str = Field(default="", description="保留轴：严格属于参考方向的核心特征")
+    ignore_context: str = Field(default="", description="剥离轴：原论文中不需要对齐的背景/病种/领域")
+    hyde_anchor_text: str = Field(default="", description="定向虚拟锚点：100~150 词英文理想目标摘要")
+    # ↑↑↑ 指定「参考方向」的单轴对齐 ↑↑↑
+
+    @field_validator("reference_directions", mode="before")
+    @classmethod
+    def _normalise_directions(cls, value: Any) -> List[str]:
+        """去空、去重、限制数量，防止 LLM 或 UI 塞进脏值。"""
+        if value is None:
+            return []
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, (list, tuple)):
+            return []
+        out: List[str] = []
+        for item in value:
+            text = str(item or "").strip()
+            if text and text not in out:
+                out.append(text)
+        return out[:6]
+
+    @field_validator("anchor_focus", "ignore_context", "hyde_anchor_text", mode="before")
+    @classmethod
+    def _normalise_axis(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        text = str(value).strip()
+        return text
+
+    @field_validator("hard_filters", mode="before")
+    @classmethod
+    def _normalise_filters(cls, value: Any) -> Dict[str, object]:
+        """归一化硬过滤：语言代码收敛到 ISO-639-1，数值过滤清掉 0/空值。
+
+        LLM 常输出 {"language": "English"} 或 {"year_min": ""}，直接透传会
+        让 API 过滤出 0 条召回；这里在入模型前统一清洗。
+        """
+        if not isinstance(value, dict):
+            return {}
+        out: Dict[str, object] = dict(value)
+
+        # work_type 已从检索层移除：即使 LLM / 旧会话仍塞进来，也在这里丢弃，
+        # 避免出现「计划里有类型限制、实际请求没带」的幽灵条件。
+        out.pop("work_type", None)
+
+        if "language" in out:
+            lang = normalize_language(out.get("language"))
+            if lang:
+                out["language"] = lang
+            else:
+                out.pop("language", None)
+
+        for key in ("year_min", "year_max", "min_citations"):
+            if key not in out:
+                continue
+            raw = out[key]
+            if raw is None or (isinstance(raw, str) and not raw.strip()):
+                out.pop(key)
+                continue
+            try:
+                number = int(float(raw))
+            except (TypeError, ValueError):
+                out.pop(key)
+                continue
+            if number <= 0:
+                out.pop(key)
+            else:
+                out[key] = number
+
+        if "require_abstract" in out and isinstance(out["require_abstract"], str):
+            out["require_abstract"] = out["require_abstract"].strip().lower() in {"true", "1", "yes", "是"}
+
+        return out
+
+
+class PaperCandidate(BaseModel):
+    """召回池中的一篇文献。URL 字段只允许代码层读写。"""
+
+    internal_id: str = ""
+    title: str
+    abstract: str = ""
+    year: Optional[int] = None
+    authors: List[str] = Field(default_factory=list)
+    journal: Optional[str] = None
+    language: Optional[str] = None
+    work_type: Optional[str] = None
+    cited_by_count: int = 0
+    doi: Optional[str] = None
+    source: str = "unknown"
+
+    # ↓↓↓ 真实网络地址：严禁进入 LLM prompt ↓↓↓
+    landing_url: str = ""
+    oa_pdf_url: Optional[str] = None
+    # ↑↑↑ 真实网络地址：严禁进入 LLM prompt ↑↑↑
+
+    @field_validator("language", mode="before")
+    @classmethod
+    def _normalise_language(cls, value: Any) -> Optional[str]:
+        """OpenAlex 给 "en"、PubMed 给 "eng"，统一成两字母代码才能正确比较。"""
+        lang = normalize_language(value)
+        if lang:
+            return lang
+        text = str(value).strip() if value is not None else ""
+        return text or None
+
+    def to_llm_payload(self) -> Dict[str, object]:
+        """发给 LLM 的唯一合法载体（白名单）。
+
+        刻意不包含 doi / landing_url / oa_pdf_url / source，
+        从结构上保证 LLM 既看不到、也无从改写真实地址。
+        """
+        return {
+            "internal_id": self.internal_id,
+            "title": self.title,
+            "abstract": self.abstract,
+            "year": self.year,
+            "journal": self.journal,
+            "authors": self.authors[:8],
+            "cited_by_count": self.cited_by_count,
+        }
+
+
+class PaperEvaluation(BaseModel):
+    """LLM 结构化精排 + 动态抽表结果。"""
+
+    internal_id: str
+    relevance_score: float = Field(ge=0.0, le=10.0)
+    relevance_reason: str
+    extracted: Dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("extracted", mode="before")
+    @classmethod
+    def _normalise_extracted(cls, value: Any) -> Dict[str, str]:
+        """在类型校验前归一化：LLM 常输出 null / "" / 空白，统一成 '摘要未提及'。"""
+        if not isinstance(value, dict):
+            return {}
+        clean: Dict[str, str] = {}
+        for key, val in value.items():
+            text = "" if val is None else str(val).strip()
+            clean[str(key)] = text or NOT_MENTIONED
+        return clean
+
+
+class EvaluationBatch(BaseModel):
+    """每批 10 篇的结构化输出信封。"""
+
+    evaluations: List[PaperEvaluation] = Field(default_factory=list)
+
+
+class ResultRow(BaseModel):
+    """最终展示/导出行。URL 由代码层按 internal_id 回填。"""
+
+    internal_id: str
+    title: str
+    year: Optional[int] = None
+    journal: Optional[str] = None
+    authors: List[str] = Field(default_factory=list)
+    source: str = ""
+    doi: Optional[str] = None
+    landing_url: str = ""
+    oa_pdf_url: Optional[str] = None
+    coarse_score: float = 0.0
+    rerank_score: float = 0.0
+    relevance_score: float = 0.0
+    relevance_reason: str = ""
+    extracted: Dict[str, str] = Field(default_factory=dict)
+
+
+# --------------------------------------------------------------------------- #
+# 视角预设
+# --------------------------------------------------------------------------- #
+class PerspectivePreset(BaseModel):
+    key: str
+    name: str
+    description: str
+    extraction_columns: List[str]
+
+
+PERSPECTIVES: Dict[str, PerspectivePreset] = {
+    "clinical_rwe": PerspectivePreset(
+        key="clinical_rwe",
+        name="临床 / 真实世界证据（RWE）",
+        description="关注研究设计、人群、数据来源、终点与统计方法是否明确。",
+        extraction_columns=[
+            "研究设计",
+            "样本量",
+            "人群/入排标准",
+            "数据来源",
+            "随访时长",
+            "主要终点",
+            "统计方法",
+            "关键结论",
+        ],
+    ),
+    "medical_ai": PerspectivePreset(
+        key="medical_ai",
+        name="医疗 AI",
+        description="关注任务、模型、训练/验证数据、指标与外部验证。",
+        extraction_columns=[
+            "任务类型",
+            "模型/架构",
+            "训练数据量",
+            "数据来源",
+            "评价指标",
+            "对比基线",
+            "外部验证",
+            "关键结论",
+        ],
+    ),
+    "general": PerspectivePreset(
+        key="general",
+        name="通用科研",
+        description="不预设领域，按自定义列抽取方法与数据要素。",
+        extraction_columns=[
+            "研究方法",
+            "研究对象/材料",
+            "样本量",
+            "数据来源",
+            "关键指标",
+            "主要结论",
+            "局限性",
+        ],
+    ),
+}
+
+
+def get_preset(key: str) -> PerspectivePreset:
+    return PERSPECTIVES.get(key, PERSPECTIVES["general"])
