@@ -55,7 +55,7 @@ def _truncate_words(text: Any, limit: int) -> str:
 def _locale_vectors(texts: Sequence[str]) -> List[List[float]]:
     """本地哈希向量（纯 CPU）；ranker 不可用时返回空表，调用方回退 Jaccard。"""
     try:
-        from ranker import Embedder
+        from core.ranker import Embedder
 
         matrix = Embedder(force_local=True)._embed_local(list(texts))
         return [list(map(float, row)) for row in matrix]

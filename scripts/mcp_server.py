@@ -31,8 +31,9 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-BASE = Path(__file__).resolve().parent
+BASE = Path(__file__).resolve().parent.parent  # 仓库根（脚本已移入 scripts/）
 sys.path.insert(0, str(BASE))
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # 同级 api_server
 
 try:  # mcp 1.x
     from mcp.server.fastmcp import FastMCP  # type: ignore
@@ -44,7 +45,7 @@ except (ImportError, ModuleNotFoundError):  # mcp 2.x：FastMCP 已更名为 MCP
     MCP_FLAVOR = "2.x(MCPServer)"
 
 import api_server as api  # noqa: E402
-from config_manager import format_diff  # noqa: E402
+from core.config_manager import format_diff  # noqa: E402
 
 server = FastMCP("lit-finder")
 

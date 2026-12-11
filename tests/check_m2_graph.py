@@ -16,6 +16,14 @@ I. FastAPI：POST /graph/snowball 鉴权（401/200/400）与返回结构
 
 from __future__ import annotations
 
+import sys as _sys
+from pathlib import Path as _Path
+
+ROOT = _Path(__file__).resolve().parent.parent
+for _p in (str(ROOT), str(ROOT / "scripts")):
+    if _p not in _sys.path:
+        _sys.path.insert(0, _p)
+
 import asyncio
 import json
 import os
@@ -45,8 +53,8 @@ from core.storage import (  # noqa: E402
     make_paper_key,
     reset_storage_singleton,
 )
-from schemas import ROLE_CO_CITED, ROLE_FOUNDATION, ROLE_FRONTIER, ROLE_TRACKING  # noqa: E402
-from schemas import GraphPaper, SnowballResult  # noqa: E402
+from core.schemas import ROLE_CO_CITED, ROLE_FOUNDATION, ROLE_FRONTIER, ROLE_TRACKING  # noqa: E402
+from core.schemas import GraphPaper, SnowballResult  # noqa: E402
 
 RESULTS: List[tuple] = []
 
@@ -230,7 +238,7 @@ check("后向/前向交叉去重计数记入诊断", "deduped" in res.diagnostic
 # D. 严格 0 LLM
 # --------------------------------------------------------------------------- #
 print("\n[D] 严格 0 次 LLM 调用")
-import ranker as rk  # noqa: E402
+from core import ranker as rk  # noqa: E402
 
 _hits: List[str] = []
 
@@ -399,7 +407,7 @@ fresh.close()
 print("\n[H] AppTest 滚雪球 UI")
 from streamlit.testing.v1 import AppTest  # noqa: E402
 
-from schemas import OutlineSection, SectionPaperRow, TopicOutlinePlan  # noqa: E402
+from core.schemas import OutlineSection, SectionPaperRow, TopicOutlinePlan  # noqa: E402
 
 APP_SRC_FOR_VER = Path("app.py").read_text(encoding="utf-8")
 APP_VERSION = re.search(r'APP_STATE_VERSION = "([^"]+)"', APP_SRC_FOR_VER).group(1)
@@ -445,7 +453,7 @@ rows = [SectionPaperRow(internal_id="p1", title="Seed Alpha", year=2018, doi="10
         SectionPaperRow(internal_id="p2", title="Seed Beta", year=2019, doi="10.1000/seed-b",
                         landing_url="https://doi.org/10.1000/seed-b", global_index=2,
                         section_id="S1", cited_by_count=90)]
-at = AppTest.from_file("app.py", default_timeout=180)
+at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=180)
 at.session_state["state_ver"] = APP_VERSION
 at.session_state["mode"] = "outline"
 at.session_state["stage"] = 3
@@ -499,7 +507,7 @@ check("APA 引文重建（作者/年份/DOI）",
           "Zhang, S." in v and "(2005)" in v and "https://doi.org/10.2000/cw10" in v
           for v in snow_blocks), str(snow_blocks)[:120])
 
-seed_at = AppTest.from_file("app.py", default_timeout=180)
+seed_at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=180)
 seed_at.session_state["state_ver"] = APP_VERSION
 seed_at.run()
 check("种子模式首屏 0 异常（无结果时不崩溃）", not seed_at.exception, str(seed_at.exception))
@@ -552,10 +560,10 @@ check("app.py 不含任何 SQL", not any(kw in app_src.upper() for kw in
 check("app.py 不含图谱计算逻辑",
       "Counter(" not in app_src and "overlap_count =" not in app_src
       and "referenced_works" not in app_src, "")
-check("api_server.py 不含 SQL", not any(kw in Path("api_server.py").read_text(encoding="utf-8").upper()
+check("api_server.py 不含 SQL", not any(kw in Path("scripts/api_server.py").read_text(encoding="utf-8").upper()
                                          for kw in ("SELECT ", "INSERT INTO", "CREATE TABLE")))
 check("MCP 已暴露 snowball_citations",
-      "snowball_citations" in Path("mcp_server.py").read_text(encoding="utf-8"), "")
+      "snowball_citations" in Path("scripts/mcp_server.py").read_text(encoding="utf-8"), "")
 check("README 已补 M2 说明",
       "M2" in Path("README.md").read_text(encoding="utf-8")
       and "/graph/snowball" in Path("README.md").read_text(encoding="utf-8"), "")

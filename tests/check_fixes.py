@@ -6,20 +6,28 @@
 3. 单路接口 400 / 超时：诊断面板出现路由明细与排查建议。
 4. LLM 字段校验失败：诊断面板出现具体字段名与原始输出片段。
 
-用法：cd D:\\wb\\搜索引擎 && ./.venv/Scripts/python.exe check_fixes.py
+用法：cd <仓库根目录> && ./.venv/Scripts/python.exe tests/check_fixes.py
 """
 
 from __future__ import annotations
+
+import sys as _sys
+from pathlib import Path as _Path
+
+ROOT = _Path(__file__).resolve().parent.parent
+for _p in (str(ROOT), str(ROOT / "scripts")):
+    if _p not in _sys.path:
+        _sys.path.insert(0, _p)
 
 import json
 from types import SimpleNamespace
 
 from streamlit.testing.v1 import AppTest
 
-from diagnostics import build_diagnosis, diagnose_text
-from ranker import LLMError, LLMClient, classify_llm_error
-from retrievers import Diagnostics, _oa_filter, dedupe_and_filter
-from schemas import EvaluationBatch, PaperCandidate, ResultRow, SearchPlan, normalize_language
+from core.diagnostics import build_diagnosis, diagnose_text
+from core.ranker import LLMError, LLMClient, classify_llm_error
+from core.retrievers import Diagnostics, _oa_filter, dedupe_and_filter
+from core.schemas import EvaluationBatch, PaperCandidate, ResultRow, SearchPlan, normalize_language
 
 RESULTS: list[tuple[bool, str, str]] = []
 
@@ -46,7 +54,7 @@ def make_row(rid: str = "C0001", score: float = 8.0) -> ResultRow:
 
 
 def new_app():
-    return AppTest.from_file("app.py", default_timeout=120).run()
+    return AppTest.from_file(str(ROOT / "app.py"), default_timeout=120).run()
 
 
 def texts(elements) -> str:

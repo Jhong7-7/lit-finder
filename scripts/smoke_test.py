@@ -15,9 +15,9 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # 仓库根
 
-from ranker import (  # noqa: E402
+from core.ranker import (  # noqa: E402
     Embedder,
     LLMClient,
     MockLLMClient,
@@ -27,10 +27,10 @@ from ranker import (  # noqa: E402
     rows_to_dataframe,
     to_bibtex,
 )
-from retrievers import retrieve_all  # noqa: E402
-from schemas import NOT_MENTIONED, PaperEvaluation, get_preset  # noqa: E402
+from core.retrievers import retrieve_all  # noqa: E402
+from core.schemas import NOT_MENTIONED, PaperEvaluation, get_preset  # noqa: E402
 
-BASE = Path(__file__).resolve().parent
+BASE = Path(__file__).resolve().parent.parent  # 仓库根
 load_dotenv(BASE / ".env")
 logging.basicConfig(
     level=logging.INFO,

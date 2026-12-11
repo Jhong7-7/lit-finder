@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional, Sequence
 import httpx
 
 from .storage import LitStorage, make_paper_key, normalize_doi, normalize_title, peek_storage
-from schemas import (ROLE_CO_CITED, ROLE_FOUNDATION, ROLE_FRONTIER, ROLE_TRACKING,
+from core.schemas import (ROLE_CO_CITED, ROLE_FOUNDATION, ROLE_FRONTIER, ROLE_TRACKING,
                      GraphPaper, SnowballResult)
 
 OA_BASE = "https://api.openalex.org"

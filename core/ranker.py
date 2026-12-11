@@ -19,7 +19,7 @@ import httpx
 import numpy as np
 from pydantic import BaseModel, Field, ValidationError
 
-from schemas import (
+from core.schemas import (
     DEFAULT_CITATION_ROLE,
     DIRECTION_COLUMN,
     NOT_MENTIONED,
@@ -2157,7 +2157,7 @@ async def deep_extract_with_provenance(
     from core.fulltext import parse_pdf_to_fulltext
     from core.local_rag import retrieve_evidence_bundle
     from core.storage import make_cache_key, make_paper_key
-    from schemas import DeepExtractionPayload
+    from core.schemas import DeepExtractionPayload
 
     diag = diagnostics if isinstance(diagnostics, dict) else {}
     for name in ("llm_calls", "cache_hits", "parsed_fulltext", "abstract_fallbacks",

@@ -26,7 +26,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from schemas import PERSPECTIVES, normalize_language
+from core.schemas import PERSPECTIVES, normalize_language
 
 logger = logging.getLogger("lit-finder.config")
 
@@ -640,7 +640,7 @@ class ConfigManager:
         """Streamlit 侧同步入口（内部跑一次事件循环）。"""
         import asyncio
 
-        from ranker import LLMError  # 局部导入：避免配置模块强依赖 LLM 模块
+        from core.ranker import LLMError  # 局部导入：避免配置模块强依赖 LLM 模块
 
         try:
             return asyncio.run(self.apply_instruction(instruction, llm=llm))
@@ -705,7 +705,7 @@ class ConfigManager:
         if not self._persist_path:
             return
         try:  # v2.0：云端模式配置只留内存，绝不写 engine_config.json（防跨访客串配置）
-            from cloud_guard import is_cloud_mode
+            from core.cloud_guard import is_cloud_mode
 
             if is_cloud_mode():
                 logger.info("云端模式：配置仅保留在内存，不写 %s", self._persist_path)

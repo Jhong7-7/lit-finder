@@ -13,10 +13,18 @@ C. 不污染其他分节（渲染级 AppTest）：
    - 用户修改的写作要点保持不变（不被覆盖）；
    - 要点修改后出现轻量提示；删除/新增等原交互不受影响。
 
-用法：cd D:\\wb\\搜索引擎 && ./.venv/Scripts/python.exe check_outline_regen.py
+用法：cd <仓库根目录> && ./.venv/Scripts/python.exe tests/check_outline_regen.py
 """
 
 from __future__ import annotations
+
+import sys as _sys
+from pathlib import Path as _Path
+
+ROOT = _Path(__file__).resolve().parent.parent
+for _p in (str(ROOT), str(ROOT / "scripts")):
+    if _p not in _sys.path:
+        _sys.path.insert(0, _p)
 
 import asyncio
 import sys
@@ -27,9 +35,9 @@ from typing import Any, List
 
 from streamlit.testing.v1 import AppTest
 
-import ranker as rk
+from core import ranker as rk
 from core.storage import LitStorage
-from schemas import OutlineSection, TopicOutlinePlan
+from core.schemas import OutlineSection, TopicOutlinePlan
 
 RESULTS: list[tuple[bool, str, str]] = []
 
@@ -178,7 +186,7 @@ check("模型缺锚点 → 兜底补齐 ok=True", r_part.get("ok") is True and l
 # --------------------------------------------------------------------------- #
 print("[C] AppTest 渲染级：仅本节更新")
 
-import retrievers as rv
+from core import retrievers as rv
 
 _orig_outline = rk.generate_topic_outline
 _orig_retrieve_outline = rv.retrieve_by_outline
@@ -223,7 +231,7 @@ def fake_regen(topic, section_title, writing_points, lit_preference="balanced", 
 rk.regenerate_section_queries_and_anchor = fake_regen
 
 try:
-    at = AppTest.from_file("app.py", default_timeout=180).run()
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=180).run()
     at.text_input(key="topic_in").input(TOPIC)
     at.button(key="btn_outline_plan").click().run()
     check("进入 Step2", at.session_state.get("stage") == 2, str(at.session_state.get("stage")))

@@ -15,6 +15,14 @@ F. 工程卫生：行数红线、分层（app 无 SQL / Prompt / 正则）、0 �
 
 from __future__ import annotations
 
+import sys as _sys
+from pathlib import Path as _Path
+
+ROOT = _Path(__file__).resolve().parent.parent
+for _p in (str(ROOT), str(ROOT / "scripts")):
+    if _p not in _sys.path:
+        _sys.path.insert(0, _p)
+
 import asyncio
 import json
 import os
@@ -40,8 +48,8 @@ os.environ["LITFINDER_DB_PATH"] = str(DB_FILE)
 from core import analyzer as an  # noqa: E402
 from core import factcheck as fcheck  # noqa: E402
 from core.storage import LitStorage, make_paper_key, reset_storage_singleton  # noqa: E402
-from ranker import MockLLMClient  # noqa: E402
-from schemas import (  # noqa: E402
+from core.ranker import MockLLMClient  # noqa: E402
+from core.schemas import (  # noqa: E402
     ConflictPoint, ConflictSide, ConsensusPoint, ConsensusRadarPayload,
     FactCheckItem, FactCheckPayload,
 )
@@ -391,7 +399,7 @@ print("\n[D] AppTest：共识雷达与草稿引文体检")
 APP_SRC = Path("app.py").read_text(encoding="utf-8")
 APP_VERSION = re.search(r'APP_STATE_VERSION = "([^"]+)"', APP_SRC).group(1)
 from streamlit.testing.v1 import AppTest  # noqa: E402
-from schemas import OutlineSection, SectionPaperRow, TopicOutlinePlan  # noqa: E402
+from core.schemas import OutlineSection, SectionPaperRow, TopicOutlinePlan  # noqa: E402
 
 RADAR_CALLS: List[Dict[str, Any]] = []
 CHECK_CALLS: List[str] = []
@@ -457,7 +465,7 @@ rows = [SectionPaperRow(internal_id="p1", title="Seed Alpha", year=2018, doi="10
                         landing_url="https://doi.org/10.1000/seed-a", global_index=1,
                         section_id="S1", cited_by_count=120,
                         extracted={"精度": "0.09 K"})]
-at = AppTest.from_file("app.py", default_timeout=180)
+at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=180)
 at.session_state["state_ver"] = APP_VERSION
 at.session_state["mode"] = "outline"
 at.session_state["stage"] = 3
@@ -500,7 +508,7 @@ check("逐条核查卡片渲染原文与页码",
       or "Precision reached 0.09 kelvin." in "\n".join(m.value for m in at.markdown), "")
 check("越界引用判定可见", any("越界引用" in m.value for m in at.markdown), "")
 
-seed_at = AppTest.from_file("app.py", default_timeout=180)
+seed_at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=180)
 seed_at.session_state["state_ver"] = APP_VERSION
 seed_at.run()
 check("种子模式首屏 0 异常（无结果时不崩溃）", not seed_at.exception, str(seed_at.exception))
@@ -585,7 +593,7 @@ check("app.py 不含引文正则解析",
       "_CITE_RE" not in APP_SRC and "_RANGE_RE" not in APP_SRC and "re.compile(r\"\\[" not in APP_SRC, "")
 check("app.py 不含 SQL", not any(kw in APP_SRC.upper()
                                  for kw in ("SELECT ", "INSERT INTO", "CREATE TABLE", "PRAGMA ")), "")
-api_src = Path("api_server.py").read_text(encoding="utf-8")
+api_src = Path("scripts/api_server.py").read_text(encoding="utf-8")
 check("api_server.py 不含 SQL",
       not any(kw in api_src.upper() for kw in ("SELECT ", "INSERT INTO", "CREATE TABLE")), "")
 heavy = ("networkx", "torch", "tensorflow", "transformers", "numpy", "pandas", "sklearn")
@@ -603,7 +611,7 @@ tracked = subprocess.run(["git", "ls-files"], capture_output=True, text=True).st
 check("无 .pdf / .db 进入版本库",
       not [p for p in tracked if p.lower().endswith(".pdf") or p.endswith((".db", ".db-wal", ".db-shm"))], "")
 check("data/ 未进入版本库", not [p for p in tracked if p.startswith("data/")])
-scan = AN_SRC + FC_SRC + Path("check_m4_analyzer.py").read_text(encoding="utf-8") + APP_SRC
+scan = AN_SRC + FC_SRC + Path(__file__).read_text(encoding="utf-8") + APP_SRC
 check("新增文件无硬编码密钥",
       not re.search(r"(sk-[A-Za-z0-9]{20,}|api[_-]?key\s*[:=]\s*['\"][^'\"]{12,})", scan), "")
 staged = subprocess.run(["git", "diff", "--cached", "--name-only"],

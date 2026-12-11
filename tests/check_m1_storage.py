@@ -17,6 +17,14 @@ J. FastAPI：GET /storage/stats（含鉴权）+ 工程卫生（.db 已忽略）
 
 from __future__ import annotations
 
+import sys as _sys
+from pathlib import Path as _Path
+
+ROOT = _Path(__file__).resolve().parent.parent
+for _p in (str(ROOT), str(ROOT / "scripts")):
+    if _p not in _sys.path:
+        _sys.path.insert(0, _p)
+
 import asyncio
 import json
 import os
@@ -47,9 +55,9 @@ from core.storage import (  # noqa: E402
     normalize_title,
     reset_storage_singleton,
 )
-import ranker as rk  # noqa: E402
-import retrievers as rv  # noqa: E402
-from schemas import PaperCandidate, PaperEvaluation, OutlineSection, TopicOutlinePlan  # noqa: E402
+from core import ranker as rk  # noqa: E402
+from core import retrievers as rv  # noqa: E402
+from core.schemas import PaperCandidate, PaperEvaluation, OutlineSection, TopicOutlinePlan  # noqa: E402
 
 RESULTS: List[tuple[bool, str, str]] = []
 
@@ -360,7 +368,7 @@ print("\n[I] AppTest 侧边栏本地库")
 from streamlit.testing.v1 import AppTest  # noqa: E402
 
 get_storage().upsert_papers([paper(50, doi="10.1038/ui", title="UIKit nanodiamond probe")])
-at = AppTest.from_file("app.py", default_timeout=120).run()
+at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=120).run()
 check("AppTest 首屏 0 异常", not at.exception, str(at.exception))
 metrics = {m.label: m.value for m in at.sidebar.metric}
 check("侧栏展示文献数", int(metrics.get("文献", -1)) > 0, str(metrics))
@@ -375,7 +383,7 @@ check("FTS 检索有结果输出",
 
 get_storage().set_llm_cache_batch([{"cache_key": "ui-cache", "paper_key": "doi:10.1038/ui",
                                     "task_type": "seed_eval", "payload": {"score": 1}}])
-at2 = AppTest.from_file("app.py", default_timeout=120).run()
+at2 = AppTest.from_file(str(ROOT / "app.py"), default_timeout=120).run()
 cache_metric = {m.label: m.value for m in at2.sidebar.metric}.get("缓存条目")
 at2.sidebar.button(key="btn_clear_cache").click().run()
 check("清缓存按钮 0 异常", not at2.exception, str(at2.exception))

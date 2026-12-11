@@ -17,8 +17,8 @@ import json
 import re
 from typing import Any, Dict, List, Optional, Sequence
 
-from exporters import build_conflict_radar_markdown
-from ranker import _scrub_urls
+from core.exporters import build_conflict_radar_markdown
+from core.ranker import _scrub_urls
 
 MAX_PAPERS, MIN_PAPERS, EVIDENCE_WORDS = 8, 2, 150
 MAX_CLAIMS = 15
@@ -210,7 +210,7 @@ async def analyze_consensus_and_conflicts(papers: Sequence[Any], storage: Any, t
                                           max_papers: int = MAX_PAPERS) -> Dict[str, Any]:
     """少于 2 篇 0-LLM 拦截；否则 1 次 `json_object` 调用，同输入二次直接命中缓存。"""
     from core.storage import make_cache_key
-    from schemas import ConsensusRadarPayload
+    from core.schemas import ConsensusRadarPayload
 
     diag = _diag(diagnostics)
     items = _norm_papers(papers, storage)
@@ -283,6 +283,6 @@ async def check_draft_citations(draft_text: str, ref_papers: Sequence[Any], stor
 
 def build_factcheck_markdown(result: Dict[str, Any]) -> str:
     """引文体检 Markdown 报告（转调 `exporters.build_factcheck_markdown`）。"""
-    from exporters import build_factcheck_markdown as build
+    from core.exporters import build_factcheck_markdown as build
 
     return build(result)

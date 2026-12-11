@@ -11,6 +11,14 @@ F. AppTest：第三个 Tab 完整三步流转 + 导出渲染
 
 from __future__ import annotations
 
+import sys as _sys
+from pathlib import Path as _Path
+
+ROOT = _Path(__file__).resolve().parent.parent
+for _p in (str(ROOT), str(ROOT / "scripts")):
+    if _p not in _sys.path:
+        _sys.path.insert(0, _p)
+
 import asyncio
 import json
 import sys
@@ -20,10 +28,10 @@ from typing import Any, Dict, List
 
 from streamlit.testing.v1 import AppTest
 
-import exporters as ex
-import ranker as rk
-import retrievers as rv
-from schemas import (
+from core import exporters as ex
+from core import ranker as rk
+from core import retrievers as rv
+from core.schemas import (
     OutlineSection,
     PaperCandidate,
     SectionEvalBatch,
@@ -45,7 +53,7 @@ def texts(elements) -> str:
 
 
 def new_app():
-    return AppTest.from_file("app.py", default_timeout=180).run()
+    return AppTest.from_file(str(ROOT / "app.py"), default_timeout=180).run()
 
 
 def cand(i: str, title: str, year: int = 2021, **extra: Any) -> PaperCandidate:

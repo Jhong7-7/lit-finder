@@ -23,8 +23,8 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from core.analyzer import CACHE_SALT, MAX_CLAIMS, OVERFLOW, VERDICTS, _clip, _diag, _entry, _norm_papers
 from core.local_rag import retrieve_evidence_bundle
-from exporters import build_factcheck_markdown
-from ranker import _scrub_urls
+from core.exporters import build_factcheck_markdown
+from core.ranker import _scrub_urls
 
 FACTCHECK_SYSTEM = """你是严格的引文核查员，逐条判断草稿论断是否被所引文献证据支持，禁止引入外部知识。
 规则：1) 每条输入 (claim_id, ref_num) 必须输出一个对象，claim_id 与 ref_num 原样回填；2) verdict 仅「完全支持」/「部分支持/过度推断」/「与原文矛盾」/「证据不足」；
@@ -114,7 +114,7 @@ async def check_draft_citations(draft_text: str, ref_papers: Sequence[Any], stor
                                 llm: Any = None) -> Dict[str, Any]:
     """正则解析 → 越界 0-LLM 判错 → 精准证据 → 1 次批量核验 → 坐标回查回填。"""
     from core.storage import make_cache_key
-    from schemas import FactCheckPayload
+    from core.schemas import FactCheckPayload
 
     diag = _diag(diagnostics)
     papers = _norm_papers(ref_papers, storage)

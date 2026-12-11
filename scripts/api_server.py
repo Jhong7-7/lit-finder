@@ -26,14 +26,15 @@ from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
 
-BASE = Path(__file__).resolve().parent
+BASE = Path(__file__).resolve().parent.parent  # 仓库根（脚本已移入 scripts/）
 sys.path.insert(0, str(BASE))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 load_dotenv(BASE / ".env")
 
 from fastapi import Depends, FastAPI, HTTPException, Request  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
-from config_manager import (  # noqa: E402
+from core.config_manager import (  # noqa: E402
     ConfigManager,
     EngineConfig,
     apply_patch,
@@ -41,12 +42,12 @@ from config_manager import (  # noqa: E402
     format_diff,
     nl_to_config_patch,
 )
-from diagnostics import build_diagnosis  # noqa: E402
+from core.diagnostics import build_diagnosis  # noqa: E402
 from core import graph as citation_graph  # noqa: E402  模块级引用：便于单测注入替身
 from core.analyzer import analyze_consensus_and_conflicts, check_draft_citations  # noqa: E402
 from core.storage import StorageError, get_storage, make_paper_key, normalize_doi  # noqa: E402
-from exporters import reference_list, snowball_caption  # noqa: E402
-from ranker import (  # noqa: E402
+from core.exporters import reference_list, snowball_caption  # noqa: E402
+from core.ranker import (  # noqa: E402
     Embedder,
     LLMClient,
     MockLLMClient,
@@ -57,7 +58,7 @@ from ranker import (  # noqa: E402
     generate_topic_outline,
     rank_and_assign_sections,
 )
-from retrievers import (  # noqa: E402
+from core.retrievers import (  # noqa: E402
     Diagnostics,
     lookup_paper_exact,
     lookup_papers_batch,
@@ -65,7 +66,7 @@ from retrievers import (  # noqa: E402
     retrieve_all,
     retrieve_by_outline,
 )
-from schemas import OutlineSection, TopicOutlinePlan  # noqa: E402
+from core.schemas import OutlineSection, TopicOutlinePlan  # noqa: E402
 
 logger = logging.getLogger("lit-finder.api")
 

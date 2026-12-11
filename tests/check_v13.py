@@ -14,6 +14,14 @@ I. 工程卫生：版本戳、依赖、忽略规则
 
 from __future__ import annotations
 
+import sys as _sys
+from pathlib import Path as _Path
+
+ROOT = _Path(__file__).resolve().parent.parent
+for _p in (str(ROOT), str(ROOT / "scripts")):
+    if _p not in _sys.path:
+        _sys.path.insert(0, _p)
+
 import asyncio
 import json
 import os
@@ -38,9 +46,9 @@ from fastapi.testclient import TestClient  # noqa: E402
 from streamlit.testing.v1 import AppTest  # noqa: E402
 
 import api_server as api  # noqa: E402
-import ranker as rk  # noqa: E402
-import retrievers as rv  # noqa: E402
-from config_manager import (  # noqa: E402
+from core import ranker as rk  # noqa: E402
+from core import retrievers as rv  # noqa: E402
+from core.config_manager import (  # noqa: E402
     ConfigManager,
     ConfigPatch,
     EngineConfig,
@@ -50,7 +58,7 @@ from config_manager import (  # noqa: E402
     nl_to_config_patch,
     regex_config_patch,
 )
-from schemas import (  # noqa: E402
+from core.schemas import (  # noqa: E402
     EvaluationBatch,
     OutlineSection,
     PaperCandidate,
@@ -572,7 +580,7 @@ CONFIG_FILE = Path("engine_config.json")
 if CONFIG_FILE.exists():
     CONFIG_FILE.unlink()
 
-at = AppTest.from_file("app.py", default_timeout=180).run()
+at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=180).run()
 check("首屏无异常", not list(at.exception), str(at.exception))
 check("侧边栏 top_n 初值 10", at.sidebar.slider(key="cfg_top_n").value == 10, str(at.sidebar.slider(key="cfg_top_n").value))
 check("侧边栏单页条数初值 30", at.sidebar.number_input(key="cfg_per_page").value == 30)

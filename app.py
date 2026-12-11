@@ -27,7 +27,7 @@ load_dotenv(BASE / ".env")
 # 避免 httpx 的 INFO 日志刷屏界面
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
-from ranker import (  # noqa: E402
+from core.ranker import (  # noqa: E402
     Embedder,
     LLMClient,
     MockLLMClient,
@@ -38,7 +38,7 @@ from ranker import (  # noqa: E402
     rows_to_dataframe,
     to_bibtex,
 )
-from diagnostics import build_diagnosis, diagnose_text  # noqa: E402
+from core.diagnostics import build_diagnosis, diagnose_text  # noqa: E402
 from core.storage import (  # noqa: E402
     StorageError,
     cleanup_stale_session_dbs,
@@ -46,7 +46,7 @@ from core.storage import (  # noqa: E402
     get_storage,
     make_paper_key,
 )
-from cloud_guard import (  # noqa: E402  v2.0：云端双模式鉴权与配额（纯逻辑）
+from core.cloud_guard import (  # noqa: E402  v2.0：云端双模式鉴权与配额（纯逻辑）
     RuntimeAuth,
     check_pdf_quota,
     evict_pdf_uploads,
@@ -67,14 +67,14 @@ from core.ui_theme import (  # noqa: E402  v2.1：星辉纸感主题 + 吉祥物
     meta_pills_html,
     render_mascot,
 )
-from parser import ParsedDocument, parse_document  # noqa: E402
-from report import (  # noqa: E402
+from core.parser import ParsedDocument, parse_document  # noqa: E402
+from core.report import (  # noqa: E402
     NO_LINK_TIP,
     build_report_markdown,
     count_links,
     data_source_text,
 )
-from exporters import (  # noqa: E402
+from core.exporters import (  # noqa: E402
     STYLE_KEYS,
     STYLE_LABELS,
     apa_entry,
@@ -86,16 +86,16 @@ from exporters import (  # noqa: E402
     snowball_strength,
     to_bibtex_aligned,
 )
-from retrievers import Diagnostics, retrieve_all  # noqa: E402
-import ranker as rk  # noqa: E402  模块级引用：便于单测替换 fetch/summarize
-import retrievers as rv  # noqa: E402
+from core.retrievers import Diagnostics, retrieve_all  # noqa: E402
+from core import ranker as rk  # noqa: E402  模块级引用：便于单测替换 fetch/summarize
+from core import retrievers as rv  # noqa: E402
 from core import graph as citation_graph  # noqa: E402  M2 零 LLM 引文滚雪球
-from config_manager import (  # noqa: E402
+from core.config_manager import (  # noqa: E402
     ConfigManager,
     EngineConfig,
     format_diff,
 )
-from schemas import (  # noqa: E402
+from core.schemas import (  # noqa: E402
     DIRECTION_COLUMN,
     DIRECTION_LABELS,
     LIT_PREFERENCES,
@@ -353,7 +353,7 @@ def render_paper_cards(rows_shown: List[Any], display_columns: List[str], key_pr
     （联动 M2/M3/M4 的 selected_ids）。每卡含前 4 项非空抽取结论（其余折叠）、
     真实 DOI / OA PDF 直链、单篇 GB/T 7714 引文复制。
     """
-    from ranker import NOT_MENTIONED  # 局部导入避免顶层循环依赖
+    from core.ranker import NOT_MENTIONED  # 局部导入避免顶层循环依赖
 
     picked_ids: set = set()
     records: List[Dict[str, Any]] = []

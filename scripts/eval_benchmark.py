@@ -2,9 +2,9 @@
 """轻量检索质量基准（v1.6.1）：纯离线可运行，直接调用项目真实的 Embedder 与粗排链路。
 
 用法：
-    .venv/Scripts/python.exe eval_benchmark.py                # 本地哈希向量（默认，0 网络）
-    .venv/Scripts/python.exe eval_benchmark.py --mode semantic  # 远程语义向量（需 .env 配置）
-    .venv/Scripts/python.exe eval_benchmark.py --json          # 机器可读输出
+    .venv/Scripts/python.exe scripts/eval_benchmark.py                # 本地哈希向量（默认，0 网络）
+    .venv/Scripts/python.exe scripts/eval_benchmark.py --mode semantic  # 远程语义向量（需 .env 配置）
+    .venv/Scripts/python.exe scripts/eval_benchmark.py --json          # 机器可读输出
 
 对比两组排序：
 - baseline（纯词面关键词）：查询词在 `title. abstract` 中的命中数；
@@ -25,10 +25,10 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Sequence, Tuple
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # 仓库根
 
-from ranker import Embedder, coarse_rank  # noqa: E402
-from schemas import PaperCandidate  # noqa: E402
+from core.ranker import Embedder, coarse_rank  # noqa: E402
+from core.schemas import PaperCandidate  # noqa: E402
 
 # --------------------------------------------------------------------------- #
 # 基准用例：3 个结构化真实科研场景，候选池刻意混入「跨表达同义词」的干扰项

@@ -210,7 +210,7 @@ def _extract_tables(pdf_path: str, stop_page: int,
 def _cloud_cap_mb(max_download_mb: int) -> int:
     """v2.0：云端模式把远程 PDF 下载硬上限收紧到 10MB（本地保持原值）。"""
     try:
-        from cloud_guard import PDF_MAX_MB_CLOUD, is_cloud_mode
+        from core.cloud_guard import PDF_MAX_MB_CLOUD, is_cloud_mode
 
         if is_cloud_mode():
             return max(1, min(int(max_download_mb), int(PDF_MAX_MB_CLOUD)))

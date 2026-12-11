@@ -26,7 +26,7 @@ from urllib.parse import quote
 
 import httpx
 
-from schemas import CROSS_DOMAIN_DIRECTIONS, PaperCandidate, normalize_language
+from core.schemas import CROSS_DOMAIN_DIRECTIONS, PaperCandidate, normalize_language
 
 logger = logging.getLogger("lit-finder.retrievers")
 

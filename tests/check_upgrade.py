@@ -6,11 +6,19 @@ B. 无线上种子 ID 的本地草稿降级：引文 / 参考文献记「跳过�
 C. 定向检索：SearchPlan 产出 anchor_focus / ignore_context / hyde_anchor_text，粗排查询切换到锚点。
 D. UI：上传入口与参考方向多选、Step 2 保留轴/剥离轴/锚点编辑、Step 3「方向对标点」列渲染。
 
-用法：cd D:\\wb\\搜索引擎 && ./.venv/Scripts/python.exe check_upgrade.py
+用法：cd <仓库根目录> && ./.venv/Scripts/python.exe tests/check_upgrade.py
 （全部离线，不请求任何外部接口）
 """
 
 from __future__ import annotations
+
+import sys as _sys
+from pathlib import Path as _Path
+
+ROOT = _Path(__file__).resolve().parent.parent
+for _p in (str(ROOT), str(ROOT / "scripts")):
+    if _p not in _sys.path:
+        _sys.path.insert(0, _p)
 
 import asyncio
 import json
@@ -18,11 +26,11 @@ from types import SimpleNamespace
 
 from streamlit.testing.v1 import AppTest
 
-import retrievers as rv
-from parser import ParsedDocument, extract_doi, guess_title, parse_document, strip_references
-from ranker import MockLLMClient, resolve_coarse_query
-from retrievers import retrieve_all
-from schemas import (
+from core import retrievers as rv
+from core.parser import ParsedDocument, extract_doi, guess_title, parse_document, strip_references
+from core.ranker import MockLLMClient, resolve_coarse_query
+from core.retrievers import retrieve_all
+from core.schemas import (
     DIRECTION_COLUMN,
     PaperCandidate,
     ResultRow,
@@ -302,7 +310,7 @@ print("[D] UI")
 
 
 def new_app():
-    return AppTest.from_file("app.py", default_timeout=120).run()
+    return AppTest.from_file(str(ROOT / "app.py"), default_timeout=120).run()
 
 
 def texts(elements) -> str:

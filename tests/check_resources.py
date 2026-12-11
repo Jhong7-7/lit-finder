@@ -7,11 +7,19 @@ C. 白名单核验：总结入参 0 URL 泄露（摘要/抽取字段里的网址
 D. 离线兜底总结：四个小节 + Markdown 表格。
 E. UI：Step 3 勾选 2 篇 → 点击总结 → 渲染报告 + 下载清单 + .md 导出按钮，0 异常。
 
-用法：cd D:\\wb\\搜索引擎 && ./.venv/Scripts/python.exe check_resources.py
+用法：cd <仓库根目录> && ./.venv/Scripts/python.exe tests/check_resources.py
 （提取/兜底/白名单为纯离线；UI 段用桩替换抓取与总结，不请求外部接口）
 """
 
 from __future__ import annotations
+
+import sys as _sys
+from pathlib import Path as _Path
+
+ROOT = _Path(__file__).resolve().parent.parent
+for _p in (str(ROOT), str(ROOT / "scripts")):
+    if _p not in _sys.path:
+        _sys.path.insert(0, _p)
 
 import asyncio
 import json
@@ -19,10 +27,10 @@ from types import SimpleNamespace
 
 from streamlit.testing.v1 import AppTest
 
-import ranker as rk
-import retrievers as rv
-from report import NO_LINK_TIP, build_report_markdown, count_links, resource_lines
-from schemas import DIRECTION_COLUMN, PaperCandidate, ResultRow, SearchPlan
+from core import ranker as rk
+from core import retrievers as rv
+from core.report import NO_LINK_TIP, build_report_markdown, count_links, resource_lines
+from core.schemas import DIRECTION_COLUMN, PaperCandidate, ResultRow, SearchPlan
 
 RESULTS: list[tuple[bool, str, str]] = []
 
@@ -37,7 +45,7 @@ def texts(elements) -> str:
 
 
 def new_app():
-    return AppTest.from_file("app.py", default_timeout=180).run()
+    return AppTest.from_file(str(ROOT / "app.py"), default_timeout=180).run()
 
 
 # --------------------------------------------------------------------------- #

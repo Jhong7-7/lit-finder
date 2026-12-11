@@ -22,6 +22,14 @@ J. 工程卫生：cloud_guard ≤220 行、SQL 只在 core/storage.py、临时�
 
 from __future__ import annotations
 
+import sys as _sys
+from pathlib import Path as _Path
+
+ROOT = _Path(__file__).resolve().parent.parent
+for _p in (str(ROOT), str(ROOT / "scripts")):
+    if _p not in _sys.path:
+        _sys.path.insert(0, _p)
+
 import asyncio
 import json
 import os
@@ -54,13 +62,13 @@ for _k in ("LITFINDER_CLOUD_MODE", "OWNER_PASSCODE", "LLM_API_KEY", "EMBEDDING_A
     os.environ.pop(_k, None)
 
 from core.storage import LitStorage, cleanup_stale_session_dbs, get_session_db_path  # noqa: E402
-from ranker import Embedder  # noqa: E402
-from retrievers import Diagnostics, _ensure_diag, clear_runtime_secrets  # noqa: E402
-from retrievers import mask_secrets, register_runtime_secrets  # noqa: E402
-from schemas import PaperCandidate  # noqa: E402
-from config_manager import ConfigManager  # noqa: E402
+from core.ranker import Embedder  # noqa: E402
+from core.retrievers import Diagnostics, _ensure_diag, clear_runtime_secrets  # noqa: E402
+from core.retrievers import mask_secrets, register_runtime_secrets  # noqa: E402
+from core.schemas import PaperCandidate  # noqa: E402
+from core.config_manager import ConfigManager  # noqa: E402
 from core import fulltext as ff  # noqa: E402
-import cloud_guard as cg  # noqa: E402
+from core import cloud_guard as cg  # noqa: E402
 
 RESULTS: List[tuple] = []
 
@@ -369,11 +377,12 @@ check("app.py 真实调用组合（空 dict）不抛异常", _ensure_diag({}).no
 # J. 工程卫生 + 汇总
 # --------------------------------------------------------------------------- #
 print("\n[J] 工程卫生")
-check("cloud_guard.py ≤ 240 行（收口补丁放宽：本地可调配额）", len(Path("cloud_guard.py").read_text(encoding="utf-8").splitlines()) <= 240,
-      str(len(Path("cloud_guard.py").read_text(encoding='utf-8').splitlines())))
+check("cloud_guard.py ≤ 240 行（收口补丁放宽：本地可调配额）", len(Path("core/cloud_guard.py").read_text(encoding="utf-8").splitlines()) <= 240,
+      str(len(Path("core/cloud_guard.py").read_text(encoding='utf-8').splitlines())))
 sql_only = all(not any(kw in Path(p).read_text(encoding="utf-8")
                        for kw in ("SELECT ", "INSERT INTO", "DELETE FROM"))
-               for p in ("app.py", "api_server.py", "retrievers.py", "ranker.py", "cloud_guard.py"))
+               for p in ("app.py", "scripts/api_server.py", "core/retrievers.py", "core/ranker.py",
+                         "core/cloud_guard.py"))
 check("SQL 只在 core/storage.py", sql_only, "")
 
 # --------------------------------------------------------------------------- #
@@ -423,14 +432,16 @@ import ast as _ast
 
 _DEPRECATED = re.compile(r"^\s*(?:import|from)\s+(distutils|imp|cgi)\b")
 _dep_hits = []
-for py in list(Path(".").glob("*.py")) + list(Path("core").glob("*.py")):
+for py in (list(Path(".").glob("*.py")) + list(Path("core").glob("*.py"))
+           + list(Path("scripts").glob("*.py")) + list(Path("tests").glob("*.py"))):
     for ln in py.read_text(encoding="utf-8").splitlines():
         if _DEPRECATED.match(ln):
             _dep_hits.append(f"{py.name}: {ln.strip()}")
 check("源码无 Python 3.12 已移除的标准库（distutils/imp/cgi）", not _dep_hits, "; ".join(_dep_hits[:3]))
 
 _ast_bad = []
-for py in list(Path(".").glob("*.py")) + list(Path("core").glob("*.py")):
+for py in (list(Path(".").glob("*.py")) + list(Path("core").glob("*.py"))
+           + list(Path("scripts").glob("*.py")) + list(Path("tests").glob("*.py"))):
     try:
         _ast.parse(py.read_text(encoding="utf-8"))
     except SyntaxError as exc:
@@ -523,7 +534,7 @@ check("标签栏下有扩搜 vs 精准直查的区分说明",
 check("直查区有纯净 DOI 输入建议（含示例 DOI 与前缀警示）",
       "10.1080/22221751.2024.2302837" in _app_txt and "EMI 2024" in _app_txt, "")
 check("视角预设含「其他（自定义视角）」且条件展开自定义输入",
-      "其他（自定义视角）" in Path("schemas.py").read_text(encoding="utf-8")
+      "其他（自定义视角）" in Path("core/schemas.py").read_text(encoding="utf-8")
       and 'preset"] == "other"' in _app_txt.replace("st.session_state[", "")
       or "custom_perspective" in _app_txt, "")
 check("翻译入口已接入直查摘要 / M3 结论 / M3 原文段落",

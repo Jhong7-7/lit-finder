@@ -17,6 +17,14 @@ J. 工程卫生：行数红线、分层、0 密钥、无 .pdf / .db 入库
 
 from __future__ import annotations
 
+import sys as _sys
+from pathlib import Path as _Path
+
+ROOT = _Path(__file__).resolve().parent.parent
+for _p in (str(ROOT), str(ROOT / "scripts")):
+    if _p not in _sys.path:
+        _sys.path.insert(0, _p)
+
 import asyncio
 import glob
 import json
@@ -49,7 +57,7 @@ import pymupdf as fitz  # noqa: E402
 from core import fulltext as ft  # noqa: E402
 from core import local_rag as rag  # noqa: E402
 from core.storage import LitStorage, reset_storage_singleton  # noqa: E402
-from schemas import DeepEvidenceCell, DeepExtractionPayload  # noqa: E402
+from core.schemas import DeepEvidenceCell, DeepExtractionPayload  # noqa: E402
 
 RESULTS: List[tuple] = []
 PAPER_KEY = "doi:10.1000/m3-demo"
@@ -311,7 +319,7 @@ store.upsert_paper_fulltext(PRIOR_KEY, [
 # E. 严格 0 LLM 的解析与路由
 # --------------------------------------------------------------------------- #
 print("\n[E] 解析与路由严格 0 次 LLM")
-import ranker as rk  # noqa: E402
+from core import ranker as rk  # noqa: E402
 
 LLM_PATCHED: List[str] = []
 
@@ -490,7 +498,7 @@ print("\n[H] AppTest：深度抽表按钮与溯源核对区")
 APP_SRC = Path("app.py").read_text(encoding="utf-8")
 APP_VERSION = re.search(r'APP_STATE_VERSION = "([^"]+)"', APP_SRC).group(1)
 from streamlit.testing.v1 import AppTest  # noqa: E402
-from schemas import OutlineSection, SectionPaperRow, TopicOutlinePlan  # noqa: E402
+from core.schemas import OutlineSection, SectionPaperRow, TopicOutlinePlan  # noqa: E402
 
 DEEP_CALLS: List[Dict[str, Any]] = []
 
@@ -523,7 +531,7 @@ plan = TopicOutlinePlan(topic="测试主题", split_by_outline=True, sections=[
 rows = [SectionPaperRow(internal_id="p1", title="Seed Alpha", year=2018, doi="10.1000/seed-a",
                         landing_url="https://doi.org/10.1000/seed-a", global_index=1,
                         section_id="S1", cited_by_count=120)]
-at = AppTest.from_file("app.py", default_timeout=180)
+at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=180)
 at.session_state["state_ver"] = APP_VERSION
 at.session_state["mode"] = "outline"
 at.session_state["stage"] = 3
@@ -566,7 +574,7 @@ if frames:
           "坐标" in list(frame.columns) and "核验" in list(frame.columns), str(list(frame.columns)))
     check("证据表行数 = 列数", len(frame) == 2, str(len(frame)))
 
-seed_at = AppTest.from_file("app.py", default_timeout=180)
+seed_at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=180)
 seed_at.session_state["state_ver"] = APP_VERSION
 seed_at.run()
 check("种子模式首屏 0 异常（无结果时不崩溃）", not seed_at.exception, str(seed_at.exception))
@@ -626,7 +634,7 @@ check("app.py 不含任何 SQL",
       not any(kw in APP_SRC.upper() for kw in ("SELECT ", "INSERT INTO", "CREATE TABLE", "PRAGMA ")))
 check("app.py 不含 PDF 解析逻辑",
       not any(kw in APP_SRC for kw in ("pdfplumber", "fitz.open", "pymupdf", "get_text(")))
-api_src = Path("api_server.py").read_text(encoding="utf-8")
+api_src = Path("scripts/api_server.py").read_text(encoding="utf-8")
 check("api_server.py 不含 SQL",
       not any(kw in api_src.upper() for kw in ("SELECT ", "INSERT INTO", "CREATE TABLE")))
 check("api_server.py 不含 PDF 解析逻辑",
@@ -654,7 +662,7 @@ check("无 .pdf 进入版本库", not [p for p in tracked if p.lower().endswith(
       str([p for p in tracked if p.lower().endswith(".pdf")]))
 check("无 .db 进入版本库", not [p for p in tracked if p.endswith((".db", ".db-wal", ".db-shm"))], "")
 check("data/ 未进入版本库", not [p for p in tracked if p.startswith("data/")])
-scan_src = FT_SRC + RAG_SRC + Path("check_m3_fulltext.py").read_text(encoding="utf-8")
+scan_src = FT_SRC + RAG_SRC + Path(__file__).read_text(encoding="utf-8")
 check("新增文件无硬编码密钥",
       not re.search(r"(sk-[A-Za-z0-9]{20,}|api[_-]?key\s*[:=]\s*['\"][^'\"]{12,})", scan_src), "")
 staged = subprocess.run(["git", "diff", "--cached", "--name-only"],

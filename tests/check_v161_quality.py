@@ -19,6 +19,14 @@ F. 工程卫生：SQL 只在 core/storage.py、0 密钥、无 PDF/DB 入库、�
 
 from __future__ import annotations
 
+import sys as _sys
+from pathlib import Path as _Path
+
+ROOT = _Path(__file__).resolve().parent.parent
+for _p in (str(ROOT), str(ROOT / "scripts")):
+    if _p not in _sys.path:
+        _sys.path.insert(0, _p)
+
 import asyncio
 import importlib
 import json
@@ -51,8 +59,8 @@ from core.storage import (  # noqa: E402
     make_paper_key,
     reset_storage_singleton,
 )
-from ranker import Embedder, MockLLMClient, Ranking  # noqa: E402
-from retrievers import (  # noqa: E402
+from core.ranker import Embedder, MockLLMClient, Ranking  # noqa: E402
+from core.retrievers import (  # noqa: E402
     LOOKUP_MAX_BATCH,
     lookup_paper_exact,
     lookup_papers_batch,
@@ -60,8 +68,8 @@ from retrievers import (  # noqa: E402
     parse_lookup_query,
     title_similarity,
 )
-import retrievers as rv  # noqa: E402
-from schemas import (  # noqa: E402
+from core import retrievers as rv  # noqa: E402
+from core.schemas import (  # noqa: E402
     ConsensusRadarPayload,
     ConsensusPoint,
     FactCheckItem,
@@ -183,7 +191,7 @@ check("直查兼容 Diagnostics 实例（同一对象累计诊断）",
       and r_inst["diagnostics"]["notes"] == diag_inst.notes, str(diag_inst.notes)[:80])
 
 # 热修复回归（v1.6.1-hotfix2）：render_lookup_tab 引文渲染链 —— GB/T 7714 / APA 7 / BibTeX 对直查结果输出非空，绝不抛 NameError/TypeError
-from exporters import apa_entry, gbt7714_entry, to_bibtex_aligned  # noqa: E402
+from core.exporters import apa_entry, gbt7714_entry, to_bibtex_aligned  # noqa: E402
 _c0 = r_title["candidates"][0]
 cite_row = ResultRow(internal_id=str(_c0["paper_key"]), title=str(_c0["title"]),
                      year=_c0.get("year"), journal=str(_c0.get("journal") or ""),
@@ -198,8 +206,8 @@ check("GB/T 7714 / APA 7 / BibTeX 引文链对直查结果非空输出且含题�
       and _c0["title"][:20] in gb and _c0["title"][:20] in ap and _c0["title"][:20] in bib,
       f"gbt={len(gb)}, apa={len(ap)}, bib={len(bib)}")
 check("app.py 已导入 gbt7714_entry / apa_entry（无 NameError 潜伏）",
-      hasattr(importlib.import_module("exporters"), "gbt7714_entry")
-      and hasattr(importlib.import_module("exporters"), "apa_entry")
+      hasattr(importlib.import_module("core.exporters"), "gbt7714_entry")
+      and hasattr(importlib.import_module("core.exporters"), "apa_entry")
       and "gbt7714_entry" in Path("app.py").read_text(encoding="utf-8"), "")
 
 # 直查结果构造 ResultRow 后进 M4 雷达（离线），不抛异常
@@ -358,7 +366,7 @@ check("local_rag 余弦跨维度返回 0 分", _cosine([1.0, 2.0], [1.0, 2.0, 3.
 # --------------------------------------------------------------------------- #
 print("\n[C] 安全防护：EMBEDDING_API_KEY 环境变量 / 落盘 0 密钥 / SSRF 白名单")
 os.environ["EMBEDDING_API_KEY"] = "super-secret-embed-key"
-from retrievers import mask_secrets  # noqa: E402
+from core.retrievers import mask_secrets  # noqa: E402
 
 check("mask_secrets 遮蔽 EMBEDDING_API_KEY（随 secret_list 传入即擦除）",
       "super-secret-embed-key" not in mask_secrets(
@@ -367,7 +375,7 @@ app_src0 = Path("app.py").read_text(encoding="utf-8")
 check("app.secret_list 链路含 emb_key（EMBEDDING_API_KEY 由此进入脱敏）",
       '"emb_key"' in app_src0.split("def secret_list")[1][:300], "")
 
-from config_manager import ConfigManager, apply_patch, nl_to_config_patch  # noqa: E402
+from core.config_manager import ConfigManager, apply_patch, nl_to_config_patch  # noqa: E402
 
 cfg_path = TMP_DIR / "engine_config.json"
 mgr = ConfigManager(persist_path=cfg_path)
@@ -502,8 +510,8 @@ check("离线兜底含两段式字段且不写缓存",
 # E. 评估基准
 # --------------------------------------------------------------------------- #
 print("\n[E] eval_benchmark.py --mode hash 离线跑通")
-proc = subprocess.run([sys.executable, "eval_benchmark.py", "--mode", "hash", "--json"],
-                      capture_output=True, text=True, timeout=180, cwd=str(Path(__file__).parent))
+proc = subprocess.run([sys.executable, str(ROOT / "scripts" / "eval_benchmark.py"), "--mode", "hash", "--json"],
+                      capture_output=True, text=True, timeout=180, cwd=str(ROOT))
 check("基准脚本退出码 0", proc.returncode == 0, proc.stderr[-200:] if proc.returncode else "")
 try:
     bench = json.loads(proc.stdout)
@@ -526,8 +534,8 @@ factcheck_lines = len(Path("core/factcheck.py").read_text(encoding="utf-8").spli
 check("core/analyzer.py ≤350 行", analyzer_lines <= 350, str(analyzer_lines))
 check("core/factcheck.py ≤260 行（拆分模块）", factcheck_lines <= 260, str(factcheck_lines))
 app_src = Path("app.py").read_text(encoding="utf-8")
-api_src = Path("api_server.py").read_text(encoding="utf-8")
-rv_src = Path("retrievers.py").read_text(encoding="utf-8")
+api_src = Path("scripts/api_server.py").read_text(encoding="utf-8")
+rv_src = Path("core/retrievers.py").read_text(encoding="utf-8")
 check("app.py 无 SQL", not any(tag in app_src for tag in ("SELECT ", "INSERT ", "UPDATE ", "CREATE TABLE")), "")
 check("api_server.py 无 SQL", not any(tag in api_src for tag in ("SELECT ", "INSERT ", "CREATE TABLE")), "")
 check("retrievers.py 无 SQL", not any(tag in rv_src for tag in ("SELECT ", "CREATE TABLE")), "")

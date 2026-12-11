@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from ranker import LLMError, classify_llm_error
+from core.ranker import LLMError, classify_llm_error
 
 
 def build_diagnosis(
@@ -129,7 +129,7 @@ def diagnose_text(diag: Dict[str, Any], secrets: Optional[List[str]] = None) -> 
     """
     import json
 
-    from retrievers import mask_secrets
+    from core.retrievers import mask_secrets
 
     payload = json.dumps(
         {
