@@ -5,6 +5,22 @@
 - 前端：Streamlit（三步漏斗式交互）
 - 后端：OpenAlex / Semantic Scholar / PubMed 三路并发召回 + Embedding 粗排 + LLM 结构化精排
 - 模型：任意 OpenAI 兼容接口（默认 DeepSeek）
+- 本地：SQLite（WAL + FTS5）持久化、0-Token 缓存、引文图谱缓存、全文证据库
+
+> **当前状态**：M1–M4 全部交付，8 套历史回归 + 1 套 M4 验收共 **901 项自检全绿**；8501 服务健康 200；无 `.pdf` / `*.db` / `.env` 入库。
+
+## 能力速览
+
+| 能力 | 入口 | 模型调用 | 说明 |
+|---|---|---|---|
+| 以文找文召回 | Step 1 → Step 3 | 有（精排） | 种子 DOI / 标题 / PDF → 三路并发召回 + 个人化方法口径精排 |
+| 参考方向对齐 | Step 1 勾选「参考方向」 | 有（精排） | 按指定方向做定向对齐，保留轴 / 剥离轴可编辑 |
+| 配置中心与 AI 调参 | 侧边栏 | 有时（自然语言改配置） | 全部系数收拢 `EngineConfig`，越界自动钳位、可撤销 |
+| 资源抓取 | Step 3 总结区 | 0 | OA PDF 直链 + 关联数据仓库链接，全部由代码拼接 |
+| 🕸️ 引文滚雪球 | Step 3 | **0** | 后向共被引经典 + 前向最新施引，OpenAlex + 本地边缓存 |
+| 🔬 全文抽表与句级溯源 | Step 3 | 仅 Tier-2（≤5 篇合并 1 次） | PyMuPDF / pdfplumber 确定性解析，坐标 `p4#2` / `T1` 回查原文 |
+| ⚖️ 共识与冲突雷达 | Step 3 | ≤8 篇合并 **1 次** | 共识点 / 冲突归因 / 研究空白，编号由代码回填 |
+| 🩺 草稿引文体检 | Step 3 | 合法引用合并 **1 次** | 越界编号 0 Token 直判，坐标核验后回填原文原句 |
 
 ## 设计红线
 
@@ -16,6 +32,19 @@
 | 增量精排 | Rocchio（`q + 0.7*mean(pos) - 0.5*mean(neg)`）重排后，仅对「新进入 Top N 且未评估」的文献补跑精排，复用缓存 |
 | 诊断脱敏 | `Diagnostics` 统一记录路由状态/HTTP 码/失败原因，密钥经 `mask_secrets()` 遮蔽后可一键复制 |
 | 配置不外泄 | `EngineConfig` 只有系数与开关；发给 LLM 的调参载荷仅含字段名与当前数值，不含 URL/DOI/密钥 |
+
+## 里程碑与成本控制
+
+| 里程碑 | 交付内容 | 新增文件 | 自检 | LLM 调用边界 |
+|---|---|---|---|---|
+| 基础版 | 三步漏斗、三路召回、增量精排、引文导出 | `app.py` / `retrievers.py` / `ranker.py` / `exporters.py` | 44 + 89 + 55 + 102 | 单篇精排 1 次（批量合并），跨篇总结 1 次 |
+| v1.3 | 配置中心、AI 调参、双通道接口 | `config_manager.py` / `api_server.py` / `mcp_server.py` | 147 | 自然语言改配置 1 次 `json_object`，失败走正则兜底 |
+| M1 | SQLite 持久化、FTS5 本地库、0-Token 缓存 | `core/storage.py` | 71 | 命中缓存的文献不进请求批次 |
+| M2 | 零 LLM 引文滚雪球、共被引挖掘 | `core/graph.py`（349 行） | 111 | **严格 0 次**，仅 OpenAlex 免费接口 |
+| M3 | 全文解析、表格还原、句级坐标溯源 | `core/fulltext.py` / `core/local_rag.py` | 154 | 解析与证据路由 0 次；Tier-2 每批 ≤5 篇合并 1 次 |
+| M4 | 共识/冲突雷达、草稿引文体检 | `core/analyzer.py` / `core/factcheck.py` | 128 | 雷达 ≤8 篇 1 次；体检越界 0 次、合法合并 1 次 |
+
+**统一约束**：所有走模型的路径都接 `llm_cache`（独立 `task_type`），同输入二次触发 **0 Token**；离线 / 模型失败时的确定性兜底结果**永不写入真实缓存**，避免污染后续命中。
 
 ## 目录结构
 
@@ -223,6 +252,8 @@ curl -X POST http://127.0.0.1:8502/analyze/factcheck ^
 
 ## 自检
 
+9 套脚本、共 **901 项**断言，全部使用 `tmp_path` / `:memory:` 与 Mock LLM，不会污染 `data/litfinder.db`。逐套运行：
+
 ```bash
 .venv\Scripts\python.exe check_fixes.py      # 44 项
 .venv\Scripts\python.exe check_upgrade.py    # 89 项
@@ -238,3 +269,23 @@ curl -X POST http://127.0.0.1:8502/analyze/factcheck ^
 ## 已知环境限制
 
 - Semantic Scholar 与 Europe PMC 在部分网络下不可达（`curl` 亦失败），此时对应路由会记「失败」并降级，属上游可用性问题，不影响主链路。
+- GitHub 推送在部分代理环境下会被拦截（`github.com:443` 连接被断），本项目已验证可用 **GitHub Git Data API** 逐对象对齐提交与标签。
+- PDF 解析耗时与页数线性相关，纯 CPU 串行；单篇 20MB / 15s 下载上限可在 `parse_pdf_to_fulltext` 入参处调整。
+
+## 运行环境与依赖
+
+- Python **3.10+**（本机实测 3.10 / Windows）。
+- 核心依赖：`streamlit`、`fastapi` + `uvicorn`、`pydantic v2`、`httpx`、`PyMuPDF`、`pdfplumber`、`mcp`。
+- 唯一必填配置：`.env` 中 `LLM_API_KEY`；`OPENALEX_EMAIL` 用于 OpenAlex 礼貌池，`LITFINDER_API_TOKEN` 用于对外接口鉴权（留空则仅本机可调）。
+- 非敏感运行配置写入 `engine_config.json`，本地数据写入 `data/litfinder.db`，两者均已在 `.gitignore` 排除。
+
+## 版本记录
+
+| 版本 | 里程碑 | 主要变化 |
+|---|---|---|
+| v1.2 | 基础版 | 三步漏斗 + 三路召回 + 增量精排 + 资源抓取 |
+| v1.3 | — | 配置中心、AI 调参、FastAPI / MCP 双通道 |
+| v1.4 | M1 | 本地持久化、FTS5 检索、0-Token 缓存、反馈记忆 |
+| v1.5 | M2 | 零 LLM 引文滚雪球（共被引 + 前向施引） |
+| v1.5+ | M3 | 全文解析、表格还原、句级坐标溯源 |
+| v1.6 | M4 | 共识/冲突雷达、草稿引文体检 |
