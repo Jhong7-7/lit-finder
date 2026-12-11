@@ -608,7 +608,8 @@ check("配置 token 后无凭据 401", r401.status_code == 401, str(r401.status_
 check("配置 token 后带凭据 200", r200.status_code == 200, str(r200.status_code))
 os.environ.pop("LITFINDER_API_TOKEN", None)
 check("OpenAPI 已收录新端点", "/fulltext/extract" in client.get("/openapi.json").json()["paths"])
-check("API 版本已升级", api.API_VERSION == "1.5", api.API_VERSION)
+check("API 版本已升级（≥1.5）",
+      tuple(int(x) for x in api.API_VERSION.split(".")) >= (1, 5), api.API_VERSION)
 tools = asyncio.run(__import__("mcp_server").server.list_tools())
 check("MCP 已暴露 extract_fulltext_evidence",
       "extract_fulltext_evidence" in {t.name for t in tools}, str(sorted(t.name for t in tools)))

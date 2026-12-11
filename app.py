@@ -39,6 +39,7 @@ from ranker import (  # noqa: E402
 )
 from diagnostics import build_diagnosis, diagnose_text  # noqa: E402
 from core.storage import StorageError, get_storage, make_paper_key  # noqa: E402
+from core import analyzer as academic  # noqa: E402  模块级引用：便于单测替换雷达/体检入口
 from parser import ParsedDocument, parse_document  # noqa: E402
 from report import (  # noqa: E402
     NO_LINK_TIP,
@@ -86,7 +87,7 @@ CONFIG_FILE = BASE / "engine_config.json"
 
 # 会话状态版本：改动 SearchPlan / ResultRow 结构时必须 +1，
 # 否则旧会话里的旧类实例会让新代码直接抛 AttributeError。
-APP_STATE_VERSION = "2026-12-11.10"
+APP_STATE_VERSION = "2026-12-11.11"
 # 版本不一致时需要丢弃的状态键（含控件键，避免旧输入串到新流程）
 _VERSIONED_KEYS = (
     "plan", "bundle", "ranking", "rows", "eval_cache", "feedback", "last_counts",
@@ -105,6 +106,8 @@ _VERSIONED_KEYS = (
     "snowball_result", "snowball_note",
     # M3：全文深度抽表结果与用户补传的 PDF
     "deep_extract_result", "deep_extract_note", "pdf_uploads", "pdf_pick",
+    # M4：共识/冲突雷达与草稿引文体检
+    "conflict_radar", "factcheck_result", "draft_seed", "draft_outline",
 )
 
 
@@ -573,6 +576,181 @@ def render_deep_extract_block(rows: List[Any], selected_ids: Optional[set], key_
         st.markdown("")
 
 
+def _analysis_payload(row: Any) -> Dict[str, Any]:
+    """结果行 -> 分析白名单（顺序即 `[1]..[N]`；抽取结论随行带入，摘要由本地库补齐）。"""
+    return {"doi": str(getattr(row, "doi", "") or ""), "title": str(getattr(row, "title", "") or ""),
+            "year": getattr(row, "year", None), "landing_url": str(getattr(row, "landing_url", "") or ""),
+            "oa_pdf_url": str(getattr(row, "oa_pdf_url", "") or ""),
+            "extracted": dict(getattr(row, "extracted", {}) or {})}
+
+
+def _ref_labels(papers: Dict[int, Dict[str, Any]], nums: List[int]) -> str:
+    """`[1] 标题` 形式的文献标签（标题来自雷达结果的编号对照表，模型未参与）。"""
+    return "、".join(f"[{n}] {str((papers.get(n) or {}).get('title') or '')[:30]}" for n in nums or [])
+
+
+def render_conflict_radar_block(rows: List[Any], selected_ids: Optional[set], key_prefix: str) -> None:
+    """M4 功能 A：共识/冲突雷达。证据压缩与编号回填全在本地，仅 1 次合并模型调用。"""
+    st.markdown("---")
+    st.subheader("⚖️ 学术共识与冲突雷达")
+    st.caption("每篇只送 ≤150 词核心结论，合并为 1 次模型分析；模型只给局部编号，"
+               "标题 / 年份 / DOI 由代码回填，越界编号（如 [99]）直接过滤，同输入二次 0 Token。")
+    picked = [r for r in rows if getattr(r, "internal_id", "") in (selected_ids or set())]
+    auto_pick = not picked
+    targets = (picked or list(rows))[:8]
+    if not targets:
+        st.caption("当前没有可用文献：请先跑出结果，或在表格里勾选几篇。")
+        return
+    if len(picked) > 8:
+        st.caption(f"已勾选 {len(picked)} 篇，本功能单批上限 8 篇，只分析前 8 篇。")
+    clicked = st.button(
+        "⚖️ 学术共识与冲突雷达（限勾选 ≤8 篇）", key=f"btn_radar_{key_prefix}", width="stretch",
+        help="勾选文献的核心结论压缩成 ≤150 词/篇 → 1 次模型分析 → 编号回填真实元数据；未勾选自动取 Top 5。")
+    if clicked:
+        diag: Dict[str, Any] = {"warnings": []}
+        topic = str(st.session_state.get("submitted_req") or st.session_state.get("topic_in") or "").strip()
+        try:
+            with st.spinner("压缩证据 → 单次模型分析 → 编号核验回填…"):
+                result = asyncio.run(academic.analyze_consensus_and_conflicts(
+                    [_analysis_payload(row) for row in targets], storage, topic=topic,
+                    diagnostics=diag, llm=make_llm(cfg)))
+        except Exception as exc:  # noqa: BLE001 - UI 兜底，失败不污染旧结果
+            st.session_state["conflict_radar"] = None
+            st.error(f"共识雷达失败：{type(exc).__name__}: {exc}")
+        else:
+            st.session_state["conflict_radar"] = dict(
+                result=result, auto=auto_pick,
+                note=f"未勾选文献，已自动取当前结果 Top {len(targets)}。" if auto_pick
+                else f"以勾选的 {len(targets)} 篇为分析样本。")
+            st.rerun()
+
+    payload = st.session_state.get("conflict_radar")
+    if not payload:
+        return
+    result = payload.get("result") or {}
+    if payload.get("note"):
+        st.caption(payload["note"])
+    diag_out = result.get("diagnostics") or {}
+    st.caption(
+        f"模型调用 {int(diag_out.get('llm_calls', 0))} 次 ｜ 缓存命中 {int(diag_out.get('cache_hits', 0))} ｜ "
+        f"过滤非法编号 {int(diag_out.get('filtered_refs', 0))} 个 ｜ "
+        f"证据不足丢弃 {int(diag_out.get('filtered_points', 0))} 条"
+    )
+    for warning in (diag_out.get("warnings") or [])[:4]:
+        st.warning(str(warning))
+    if result.get("message"):
+        st.info(str(result["message"]))
+    papers = {int(p["ref"]): p for p in result.get("papers") or [] if p.get("ref")}
+    if result.get("consensus_points"):
+        st.markdown("**学界共识**")
+        st.dataframe(pd.DataFrame([
+            {"共识结论": point["claim"], "强度": point["strength"],
+             "支撑文献": "、".join(f"[{r}]" for r in point["supporting_refs"]),
+             "依据": point.get("summary") or "—"}
+            for point in result["consensus_points"]]), hide_index=True, width="stretch")
+    else:
+        st.caption("未提炼出可靠共识。")
+    conflicts = result.get("conflict_points") or []
+    if conflicts:
+        st.markdown("**学术冲突与归因**")
+        for num, point in enumerate(conflicts, 1):
+            with st.container(border=True):
+                st.markdown(f"**{num}. {point['topic']}**　·　归因：`{point['attribution']}`")
+                st.markdown(f"- 观点 A：{point['side_a']['stance']}（{_ref_labels(papers, point['side_a']['refs'])}）")
+                st.markdown(f"- 观点 B：{point['side_b']['stance']}（{_ref_labels(papers, point['side_b']['refs'])}）")
+                st.caption(str(point.get("explanation") or ""))
+    else:
+        st.caption("未发现需要标注的直接冲突。")
+    if result.get("research_gaps"):
+        st.markdown("**研究空白**")
+        for gap in result["research_gaps"]:
+            st.markdown(f"- {gap}")
+    if result.get("markdown"):
+        st.download_button("⬇️ 下载共识/冲突报告 (.md)", data=str(result["markdown"]).encode("utf-8"),
+                           file_name="lit_finder_conflict_radar.md", mime="text/markdown",
+                           key=f"dl_radar_{key_prefix}")
+
+
+def render_factcheck_block(rows: List[Any], selected_ids: Optional[set], key_prefix: str) -> None:
+    """M4 功能 B：草稿引文体检。正则与越界判定 0 LLM，合法引用合并为 1 次批量核验。"""
+    st.markdown("---")
+    with st.expander("🩺 草稿引文体检（核查 [1][2] 是否张冠李戴）", expanded=False):
+        st.caption("引用编号自动绑定当前结果顺序（勾选优先，未勾选取前 10 篇）。越界编号由代码 0 Token 判错，"
+                   "合法引用按篇取精准证据后合并为 1 次核验，模型给的坐标一律回查 SQLite。")
+        picked = [r for r in rows if getattr(r, "internal_id", "") in (selected_ids or set())]
+        bound = (picked or list(rows))[:10]
+        if not bound:
+            st.caption("当前没有可用参考文献：请先跑出结果，或在表格里勾选几篇。")
+            return
+        st.markdown("**编号对照（草稿里的 [1]..[N] 即下表顺序）**")
+        st.dataframe(pd.DataFrame([
+            {"编号": f"[{num}]", "标题": str(getattr(row, "title", ""))[:48],
+             "年份": getattr(row, "year", None) or "—", "DOI": str(getattr(row, "doi", "") or "—")}
+            for num, row in enumerate(bound, 1)]), hide_index=True, width="stretch")
+        draft = st.text_area("粘贴草稿正文（支持 [1] / [1, 2] / [1-3] 引用标注）",
+                             key=f"draft_{key_prefix}", height=170,
+                             placeholder="例：该方法的精度在多项研究中一致[1, 2]，但样本量普遍偏小[3]。")
+        clicked = st.button("🩺 开始体检", key=f"btn_factcheck_{key_prefix}", width="stretch")
+        if clicked:
+            if not str(draft or "").strip():
+                st.warning("请先粘贴含引用标注的草稿正文。")
+            else:
+                diag_fc: Dict[str, Any] = {"warnings": []}
+                try:
+                    with st.spinner("正则解析引用 → 精准证据 → 单次批量核验 → 坐标回查…"):
+                        result_fc = asyncio.run(academic.check_draft_citations(
+                            draft, [_analysis_payload(row) for row in bound], storage,
+                            diagnostics=diag_fc, llm=make_llm(cfg)))
+                except Exception as exc:  # noqa: BLE001 - UI 兜底
+                    st.session_state["factcheck_result"] = None
+                    st.error(f"引文体检失败：{type(exc).__name__}: {exc}")
+                else:
+                    st.session_state["factcheck_result"] = result_fc
+                    st.rerun()
+
+        report = st.session_state.get("factcheck_result")
+        if not report:
+            return
+        stats_out = report.get("stats") or {}
+        diag_fc = report.get("diagnostics") or {}
+        cols = st.columns(5)
+        for column, (label, key) in zip(cols, (("论断", "claims"), ("完全支持", "完全支持"),
+                                              ("过度推断", "部分支持/过度推断"),
+                                              ("与原文矛盾", "与原文矛盾"), ("越界引用", "越界引用"))):
+            column.metric(label, int(stats_out.get(key, 0)))
+        st.caption(
+            f"引用 {int(stats_out.get('citations', 0))} 处 ｜ 证据不足 {int(stats_out.get('证据不足', 0))} ｜ "
+            f"模型调用 {int(diag_fc.get('llm_calls', 0))} 次 ｜ 缓存命中 {int(diag_fc.get('cache_hits', 0))} ｜ "
+            f"原文坐标核验 {int(diag_fc.get('verified_refs', 0))} 条"
+        )
+        for warning in (diag_fc.get("warnings") or [])[:4]:
+            st.warning(str(warning))
+        if not report.get("claims"):
+            st.caption("草稿里没有解析到任何 `[n]` 形式的引用标注。")
+            return
+        icons = {"完全支持": "✅", "部分支持/过度推断": "⚠️", "与原文矛盾": "❌", "证据不足": "❔", "越界引用": "🚫"}
+        for group in report["claims"]:
+            with st.container(border=True):
+                st.markdown(f"**{group['claim_id']}　{str(group['sentence'])[:110]}**")
+                if group.get("skipped"):
+                    st.caption("超出单次体检上限，本条未送模型核验。")
+                    continue
+                for item in group.get("items") or []:
+                    icon = icons.get(str(item.get("verdict")), "•")
+                    st.markdown(f"- {icon} [{item['ref_num']}] **{item['verdict']}**　{item.get('reason') or ''}")
+                    if item.get("quote_text"):
+                        st.caption(f"原文（`{item['evidence_ref']}` · 第 {item.get('page_num')} 页 · "
+                                   f"{item.get('section')}）：{str(item['quote_text'])[:220]}")
+                    elif item.get("evidence_ref"):
+                        st.caption(f"坐标 `{item['evidence_ref']}` 未能回查原文，已作废。")
+                    if item.get("suggestion"):
+                        st.caption(f"建议：{item['suggestion']}")
+        if report.get("markdown"):
+            st.download_button("⬇️ 下载体检报告 (.md)", data=str(report["markdown"]).encode("utf-8"),
+                               file_name="lit_finder_factcheck.md", mime="text/markdown",
+                               key=f"dl_factcheck_{key_prefix}")
+
+
 def init_state() -> None:
     # 会话版本戳：schema 一改，旧会话里的 SearchPlan / ResultRow 就是「旧类实例」，
     # 新代码按新字段访问会直接 AttributeError。这里先整体丢弃旧状态再重建。
@@ -618,6 +796,8 @@ def init_state() -> None:
         "deep_extract_result": None,
         "deep_extract_note": "",
         "pdf_uploads": {},
+        "conflict_radar": None,
+        "factcheck_result": None,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -1609,6 +1789,10 @@ if (
             # ---- M3：全文深度抽表 + 句级溯源（限勾选 ≤5 篇）----------------- #
             render_deep_extract_block(rows, selected_ids, "seed")
 
+            # ---- M4：共识/冲突雷达（≤8 篇·1 次调用）+ 草稿引文体检 ---------- #
+            render_conflict_radar_block(rows, selected_ids, "seed")
+            render_factcheck_block(rows, selected_ids, "seed")
+
 
 # --------------------------------------------------------------------------- #
 # 主题模式 · Step 2：大纲人工把关（可编辑章节 / 增删 / 改检索词）
@@ -1909,6 +2093,10 @@ if (
 
         # ---- M3：全文深度抽表 + 句级溯源（主题模式自动取 Top 5）----------- #
         render_deep_extract_block(outline_rows, None, "outline")
+
+        # ---- M4：共识/冲突雷达 + 草稿引文体检（主题模式按分节顺序编号）---- #
+        render_conflict_radar_block(outline_rows, None, "outline")
+        render_factcheck_block(outline_rows, None, "outline")
 
     if outline_diag:
         with st.expander("分区召回与精排诊断"):

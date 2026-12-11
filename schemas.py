@@ -606,3 +606,54 @@ class DeepExtractionPayload(BaseModel):
     """一篇文献的全部列结果；键为列名，缺列由代码补 `原文未提及`。"""
 
     cells: Dict[str, DeepEvidenceCell] = Field(default_factory=dict)
+
+
+# --------------------------------------------------------------------------- #
+# 学术共识/冲突雷达与草稿引文体检（M4）
+# 模型只允许输出「结论 + 局部编号 1..N + 坐标」，真实标题/DOI/原文由代码回填。
+# --------------------------------------------------------------------------- #
+class ConsensusPoint(BaseModel):
+    """一条学界共识：supporting_refs 是局部编号（1..N），越界编号由代码过滤。"""
+
+    claim: str = ""
+    supporting_refs: List[int] = Field(default_factory=list)
+    strength: str = "初步共识"          # 强共识 / 初步共识
+    summary: str = ""
+
+
+class ConflictSide(BaseModel):
+    stance: str = ""
+    refs: List[int] = Field(default_factory=list)
+
+
+class ConflictPoint(BaseModel):
+    """一条学术冲突：两侧立场 + 归因类别，归因非法时由代码收敛到「其他」。"""
+
+    topic: str = ""
+    side_a: ConflictSide = Field(default_factory=ConflictSide)
+    side_b: ConflictSide = Field(default_factory=ConflictSide)
+    attribution: str = "其他"
+    explanation: str = ""
+
+
+class ConsensusRadarPayload(BaseModel):
+    """单次 json_object 调用的完整输出。"""
+
+    consensus_points: List[ConsensusPoint] = Field(default_factory=list)
+    conflict_points: List[ConflictPoint] = Field(default_factory=list)
+    research_gaps: List[str] = Field(default_factory=list)
+
+
+class FactCheckItem(BaseModel):
+    """一条（论断, 引用序号）的核验结论；evidence_ref 必须能在 SQLite 查到。"""
+
+    claim_id: str = ""
+    ref_num: int = 0
+    verdict: str = "证据不足"
+    reason: str = ""
+    evidence_ref: str = ""
+    suggestion: str = ""
+
+
+class FactCheckPayload(BaseModel):
+    items: List[FactCheckItem] = Field(default_factory=list)

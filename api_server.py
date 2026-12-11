@@ -43,6 +43,7 @@ from config_manager import (  # noqa: E402
 )
 from diagnostics import build_diagnosis  # noqa: E402
 from core import graph as citation_graph  # noqa: E402  模块级引用：便于单测注入替身
+from core.analyzer import analyze_consensus_and_conflicts, check_draft_citations  # noqa: E402
 from core.storage import StorageError, get_storage, make_paper_key, normalize_doi  # noqa: E402
 from exporters import reference_list, snowball_caption  # noqa: E402
 from ranker import (  # noqa: E402
@@ -61,7 +62,7 @@ from schemas import OutlineSection, TopicOutlinePlan  # noqa: E402
 
 logger = logging.getLogger("lit-finder.api")
 
-API_VERSION = "1.5"
+API_VERSION = "1.6"
 
 # 配置落盘文件与 Streamlit 共用：改动一次，两边下次启动都拿到同一份非敏感配置
 CONFIG_FILE = BASE / "engine_config.json"
@@ -186,6 +187,26 @@ class SnowballRequest(BaseModel):
     max_backward: int = Field(default=15, description="后向共被引返回上限")
     max_forward: int = Field(default=15, description="前向施引返回上限")
     recent_years: int = Field(default=3, description="前向追踪的最近年份窗口")
+
+
+class AnalyzeConflictsRequest(BaseModel):
+    """共识/冲突雷达入参：`papers` 或 `paper_keys` / `dois` 至少给一个；单批最多 8 篇。"""
+
+    papers: List[Dict[str, Any]] = Field(default_factory=list, description="文献对象列表（顺序即编号）")
+    paper_keys: List[str] = Field(default_factory=list, description="形如 doi:10.1038/xxx 或 title:...")
+    dois: List[str] = Field(default_factory=list)
+    topic: str = ""
+    max_papers: int = Field(default=8, description="单批上限，硬保护 ≤8")
+
+
+class FactCheckRequest(BaseModel):
+    """草稿引文体检入参：`draft_text` + 参考文献顺序（`papers` 或 `paper_keys` / `dois`）。"""
+
+    draft_text: str = ""
+    papers: List[Dict[str, Any]] = Field(default_factory=list, description="参考文献，顺序即 [1]..[N]")
+    paper_keys: List[str] = Field(default_factory=list)
+    dois: List[str] = Field(default_factory=list)
+    max_claims: int = Field(default=15, description="单次核验论断上限，硬保护 ≤15")
 
 
 class FulltextExtractRequest(BaseModel):
@@ -635,6 +656,74 @@ async def fulltext_extract(body: FulltextExtractRequest) -> Dict[str, Any]:
             "diagnostics": {k: diag.get(k, 0) for k in
                             ("llm_calls", "cache_hits", "parsed_fulltext", "abstract_fallbacks",
                              "hallucinated_refs", "truncated")}}
+
+
+def _resolve_papers(papers: List[Dict[str, Any]], paper_keys: List[str],
+                    dois: List[str]) -> List[Dict[str, Any]]:
+    """`papers` 优先（顺序即编号），否则按 paper_keys / dois 组条目、元数据由本地库补齐。"""
+    items = [dict(item) for item in papers or [] if isinstance(item, dict)]
+    keys = [str(k).strip() for k in paper_keys or [] if str(k).strip()]
+    keys += [f"doi:{normalize_doi(d)}" for d in dois or [] if normalize_doi(d)]
+    items += [{"paper_key": key} for key in dict.fromkeys(keys) if key]
+    return items
+
+
+@app.post("/analyze/conflicts", dependencies=[Depends(require_auth)])
+async def analyze_conflicts(body: AnalyzeConflictsRequest) -> Dict[str, Any]:
+    """共识/冲突雷达：≤8 篇 × ≤150 词证据合并为 1 次模型调用，编号回填真实元数据。"""
+    papers = _resolve_papers(body.papers, body.paper_keys, body.dois)
+    if not papers:
+        raise HTTPException(status_code=400, detail="请提供 papers 或 paper_keys / dois 之一")
+    _ensure_storage()
+    cfg = read_env()
+    try:
+        store = get_storage()
+    except StorageError as exc:
+        raise HTTPException(status_code=503, detail=f"本地库不可用：{exc}") from exc
+    diag: Dict[str, Any] = {"warnings": []}
+    try:
+        result = await analyze_consensus_and_conflicts(
+            papers, store, topic=body.topic, diagnostics=diag, llm=make_llm(cfg),
+            max_papers=max(2, min(int(body.max_papers), 8)))
+    except Exception as exc:  # noqa: BLE001 - 出口统一脱敏
+        logger.exception("共识/冲突雷达失败")
+        raise HTTPException(status_code=502, detail=mask_secrets(
+            f"共识雷达失败：{type(exc).__name__}: {exc}", secret_list(cfg))) from exc
+    return {"ok": True, "mode": result["mode"], "topic": result.get("topic", ""),
+            "papers": result["papers"], "consensus_points": result["consensus_points"],
+            "conflict_points": result["conflict_points"], "research_gaps": result["research_gaps"],
+            "message": result.get("message", ""), "markdown": result.get("markdown", ""),
+            "warnings": [mask_secrets(str(w), secret_list(cfg)) for w in diag.get("warnings") or []][:8],
+            "diagnostics": result.get("diagnostics") or {}}
+
+
+@app.post("/analyze/factcheck", dependencies=[Depends(require_auth)])
+async def analyze_factcheck(body: FactCheckRequest) -> Dict[str, Any]:
+    """草稿引文体检：正则越界判定 0 LLM，合法引用合并 1 次批量核验 + 坐标回查原文。"""
+    if not str(body.draft_text or "").strip():
+        raise HTTPException(status_code=400, detail="请提供 draft_text 草稿正文")
+    papers = _resolve_papers(body.papers, body.paper_keys, body.dois)
+    if not papers:
+        raise HTTPException(status_code=400, detail="请提供 papers 或 paper_keys / dois 作为参考文献")
+    _ensure_storage()
+    cfg = read_env()
+    try:
+        store = get_storage()
+    except StorageError as exc:
+        raise HTTPException(status_code=503, detail=f"本地库不可用：{exc}") from exc
+    diag: Dict[str, Any] = {"warnings": []}
+    try:
+        result = await check_draft_citations(
+            body.draft_text, papers, store, max_claims=max(1, min(int(body.max_claims), 15)),
+            diagnostics=diag, llm=make_llm(cfg))
+    except Exception as exc:  # noqa: BLE001 - 出口统一脱敏
+        logger.exception("草稿引文体检失败")
+        raise HTTPException(status_code=502, detail=mask_secrets(
+            f"引文体检失败：{type(exc).__name__}: {exc}", secret_list(cfg))) from exc
+    return {"ok": True, "mode": result["mode"], "ref_map": result["ref_map"],
+            "claims": result["claims"], "stats": result["stats"], "markdown": result.get("markdown", ""),
+            "warnings": [mask_secrets(str(w), secret_list(cfg)) for w in diag.get("warnings") or []][:8],
+            "diagnostics": result.get("diagnostics") or {}}
 
 
 def main() -> None:

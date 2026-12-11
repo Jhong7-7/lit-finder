@@ -289,3 +289,83 @@ def snowball_strength(paper: Any) -> str:
     total = int(getattr(paper, "seed_total", 0) or 0)
     backward = str(getattr(paper, "direction", "backward") or "backward") == "backward"
     return (f"被 {overlap}/{total} 篇种子共引" if backward else f"引用 {overlap}/{total} 篇种子")
+
+
+# --------------------------------------------------------------------------- #
+# 共识/冲突雷达与引文体检（M4）：两份 Markdown 报告只在出口层拼装
+# --------------------------------------------------------------------------- #
+VERDICT_ORDER = ("完全支持", "部分支持/过度推断", "与原文矛盾", "证据不足", "越界引用")
+
+
+def _refs_text(refs: Any) -> str:
+    return "、".join(f"[{r}]" for r in refs or [])
+
+
+def build_conflict_radar_markdown(result: Dict[str, Any]) -> str:
+    """雷达报告：共识表 / 冲突归因卡片 / 研究空白 / 编号对照。"""
+    diag = result.get("diagnostics") or {}
+    mode = {"llm": "模型单次分析", "cached": "缓存复用（0 Token）"}.get(
+        str(result.get("mode")), "离线确定性兜底")
+    lines = [
+        "# 学术共识与冲突雷达", "",
+        f"- 主题：{result.get('topic') or '未指定'}",
+        f"- 参与文献：{int(result.get('paper_count', 0))} 篇",
+        f"- 生成方式：{mode}",
+        f"- 模型调用 {int(diag.get('llm_calls', 0))} 次 ｜ 缓存命中 {int(diag.get('cache_hits', 0))} ｜ "
+        f"过滤非法编号 {int(diag.get('filtered_refs', 0))} 个",
+        "", "## 一、学界共识", "",
+    ]
+    points = result.get("consensus_points") or []
+    if points:
+        lines += ["| 共识结论 | 强度 | 支撑文献 | 依据 |", "| --- | --- | --- | --- |"]
+        lines += [f"| {p.get('claim')} | {p.get('strength')} | {_refs_text(p.get('supporting_refs'))} | "
+                  f"{p.get('summary')} |" for p in points]
+    else:
+        lines.append("_未提炼出可靠共识。_")
+    conflicts = result.get("conflict_points") or []
+    lines += ["", "## 二、学术冲突与归因", ""]
+    if not conflicts:
+        lines.append("_未发现需要标注的直接冲突。_")
+    for num, point in enumerate(conflicts, 1):
+        lines.append(f"### {num}. {point.get('topic')}")
+        for label, key in (("A", "side_a"), ("B", "side_b")):
+            side = point.get(key) or {}
+            lines.append(f"- 观点{label}：{side.get('stance')}（{_refs_text(side.get('refs'))}）")
+        lines += [f"- 归因：**{point.get('attribution')}** — {point.get('explanation')}", ""]
+    lines += ["## 三、研究空白", ""] + [f"- {g}" for g in result.get("research_gaps") or []]
+    lines += ["", "## 附：参与文献编号对照", ""]
+    for paper in result.get("papers") or []:
+        tail = f" · DOI: {paper.get('doi')}" if paper.get("doi") else (paper.get("landing_url") or "")
+        lines.append(f"{paper.get('ref')}. {paper.get('title')}（{paper.get('year') or '年份未标注'}）{tail}")
+    return "\n".join(lines).strip() + "\n"
+
+
+def build_factcheck_markdown(result: Dict[str, Any]) -> str:
+    """体检报告：统计摘要 → 逐条核查（结论 / 理由 / 核验后的原文原句 / 改写建议）。"""
+    stats, diag = result.get("stats") or {}, result.get("diagnostics") or {}
+    tally = " ｜ ".join(f"{k} {int(stats.get(k, 0))}" for k in VERDICT_ORDER)
+    lines = [
+        "# 草稿引文体检报告", "",
+        f"- 论断 {int(stats.get('claims', 0))} 条 ｜ 引用 {int(stats.get('citations', 0))} 处",
+        f"- {tally}",
+        f"- 模型调用 {int(diag.get('llm_calls', 0))} 次 ｜ 缓存命中 {int(diag.get('cache_hits', 0))} ｜ "
+        f"原文坐标核验通过 {int(diag.get('verified_refs', 0))} 条",
+        "", "## 逐条核查", "",
+    ]
+    for claim in result.get("claims") or []:
+        lines.append(f"### [{claim.get('claim_id')}] {claim.get('sentence')}")
+        if claim.get("skipped"):
+            lines += ["_超出单次体检上限，本条未送模型核验。_", ""]
+            continue
+        for item in claim.get("items") or []:
+            lines.append(f"- 引用 [{item.get('ref_num')}] → **{item.get('verdict')}**　{item.get('reason')}")
+            if item.get("quote_text"):
+                quote = str(item["quote_text"]).replace("\n", " ")[:160]
+                lines.append(f"  - 原文（`{item['evidence_ref']}` · 第 {item.get('page_num')} 页 · "
+                             f"{item.get('section')}）：{quote}")
+            elif item.get("evidence_ref"):
+                lines.append(f"  - 坐标 `{item['evidence_ref']}` 未能回查原文，已作废。")
+            if item.get("suggestion"):
+                lines.append(f"  - 建议：{item['suggestion']}")
+        lines.append("")
+    return "\n".join(lines).strip() + "\n"

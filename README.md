@@ -21,7 +21,7 @@
 
 ```
 app.py              Streamlit 三步界面 + 会话状态与版本戳
-schemas.py          Pydantic 模型（PaperCandidate / SearchPlan / PaperEvaluation / ResultRow / 大纲 / GraphPaper）
+schemas.py          Pydantic 模型（PaperCandidate / SearchPlan / PaperEvaluation / ResultRow / 大纲 / GraphPaper / 雷达与体检载荷）
 config_manager.py   统一配置中心：EngineConfig / 钳位补丁 / 撤销栈 / 自然语言转补丁
 retrievers.py       三路召回、硬过滤漏斗、诊断、分区召回、按需资源抓取
 ranker.py           粗排、增量精排、跨篇总结、分区精排、BibTeX、URL 回填
@@ -32,9 +32,11 @@ core/storage.py     SQLite 持久化 + FTS5 本地检索 + 0-Token LLM 缓存 + 
 core/graph.py       零 LLM 引文滚雪球：后向共被引 + 前向施引 + 图谱边缓存复用
 core/fulltext.py    确定性全文解析：PyMuPDF 切章节段落 + pdfplumber 还原三线表（0 LLM）
 core/local_rag.py   本地证据路由器：FTS5 + 哈希向量 + 章节先验，硬预算截断（0 LLM）
+core/analyzer.py    学术共识/冲突雷达：≤8 篇 × ≤150 词证据合并 1 次调用 + 编号回填
+core/factcheck.py   草稿引文体检：正则越界判定（0 LLM）+ 1 次批量核验 + 坐标回查原文
 diagnostics.py      诊断构建与渲染（人话摘要 + 脱敏 JSON）
-api_server.py       对外 FastAPI 服务（127.0.0.1:8502，9 个端点）
-mcp_server.py       对外 MCP 工具壳（stdio，6 个工具）
+api_server.py       对外 FastAPI 服务（127.0.0.1:8502，11 个端点）
+mcp_server.py       对外 MCP 工具壳（stdio，8 个工具）
 check_fixes.py      44 项基础回归
 check_upgrade.py    89 项增量回归（上传、参考方向、版本戳）
 check_resources.py  55 项资源抓取与总结回归
@@ -43,6 +45,7 @@ check_v13.py        147 项配置中心 + 双通道接口回归
 check_m1_storage.py 持久化 / FTS5 / 0-Token 缓存 / 反馈记忆回归
 check_m2_graph.py   引文滚雪球：共被引排序 / 前向交集 / 0 LLM / 缓存复用 / 降级 / UI 与 API
 check_m3_fulltext.py 全文解析 / 表格还原 / 句级坐标核验 / 临时 PDF 清理 / 0 LLM 路由
+check_m4_analyzer.py 共识冲突雷达 / 引文正则解析 / 越界与伪造坐标拦截 / 1 次合并调用 / 0-Token 复用
 ```
 
 ## 快速开始
@@ -142,7 +145,28 @@ UI：Step 3（以文找文 / 主题大纲两种模式的导出区）都有「�
 
 UI：Step 3（两种模式）新增「🔬 全文深度抽表与句级溯源（限勾选 ≤5 篇）」，折叠区可为无 OA 的文献临时补传本地 PDF；结果分「深度证据表」（结论 + `[p4#2]` / `[T1]` / `[仅摘要]` 坐标徽章 + 核验状态）与「原文溯源核对区」（逐条原文原句、页码、章节，以及 Markdown 三线表 + 一键下载 `.csv`）。侧边栏本地库新增「已解析全文 / 表格数」两项统计。
 
-## 对外接口（v1.5）
+## 学术共识/冲突雷达与草稿引文体检（M4）
+
+**`core/analyzer.py`（≤350 行）· 共识/冲突雷达：1 次合并调用，0-Token 二次复用**
+
+- **硬上限**：单批最多 8 篇（超出自动截断并记诊断），少于 2 篇直接返回友好提示，**0 次模型调用**。
+- **证据压缩**：每篇优先取精排抽取到的核心结论，缺失则用摘要，统一裁到 **≤150 词**，并 `_scrub_urls` 擦除 URL 与裸 DOI。
+- **单次结构化输出**：全部文献合并为 **1 次** `json_object` 请求，输出 `consensus_points`（结论 / 支撑编号 / 「强共识」「初步共识」/ 依据）、`conflict_points`（争议焦点 / 两侧立场与编号 / 五类归因 / 归因说明）、`research_gaps`（1~3 条）。
+- **防幻觉**：模型只能给局部编号 `1..N`，越界编号（如 `[99]`）由 `_clean_refs` 过滤并计入 `filtered_refs`；编号到真实标题 / 年份 / DOI / landing_url 的映射由代码按 `papers` 对照表回填，两侧都没有合法编号的冲突条目直接丢弃。
+- **缓存**：`task_type="consensus_conflict"`，同文献集合 + 同 topic 二次调用**命中缓存（0 Token）**；离线或调用失败走年份 / 方法标签分组的确定性兜底，且**不写真实缓存**。
+- 报告由 `build_conflict_radar_markdown` 导出（共识表 + 冲突归因卡片 + 研究空白 + 编号对照）。
+
+**`core/factcheck.py` · 草稿引文体检：越界 0 LLM，合法引用合并 1 次核验**
+
+- **Step 1 · 纯正则（0 LLM）**：按中英文句号 / 换行切句，解析 `[1]`、`[1, 2]`、`[1-3]`、`[1–3]` 并展开为序号集合；`[99]` 这类越界编号**由代码直接判「越界引用」**，不消耗任何 Token。
+- **Step 2 · 精准证据（0 LLM）**：有全文走 `core/local_rag.retrieve_evidence_bundle`（`top_k_chunks=2` / `top_k_tables=1` / `max_words=250`），否则降级摘要坐标 `abstract#1`；文本一律脱敏。
+- **Step 3 · 单次批量核验**：所有合法 `(claim_id, ref_num)` 合并为 **1 次** `json_object` 请求（上限 15 条论断），四档枚举 `完全支持 / 部分支持·过度推断 / 与原文矛盾 / 证据不足`；`task_type="draft_factcheck"` 二次体检 **0 Token**。
+- **Step 4 · 坐标核验与回填**：`evidence_ref` 逐条 `get_evidence_by_ref` 回查，编造的坐标（如 `p99#9`）清空并标 `verified=False`，通过的坐标回填**真实原文原句 + 页码 + 章节 + DOI / 链接**。
+- 离线兜底按关键词重合度分档（宁可判「证据不足」也绝不断言矛盾），**不写真实缓存**；报告由 `build_factcheck_markdown` 导出。
+
+UI：Step 3（两种模式）新增「⚖️ 学术共识与冲突雷达（限勾选 ≤8 篇）」——学界共识表、学术冲突与归因卡片、研究空白，可下载 `.md`；以及折叠区「🩺 草稿引文体检（核查 [1][2] 是否张冠李戴）」——自动绑定当前结果顺序并给出编号对照，粘贴草稿后按严重程度展示统计摘要与逐条核查卡片（含回查到的原文原句、页码与改写建议），可下载体检报告。
+
+## 对外接口（v1.6）
 
 ### FastAPI（默认 `127.0.0.1:8502`）
 
@@ -161,6 +185,8 @@ UI：Step 3（两种模式）新增「🔬 全文深度抽表与句级溯源（�
 | GET | `/storage/stats` | 本地库只读统计（文献数 / 缓存条数 / 👍👎 / 库体积）；库不可用时返回 `available:false` |
 | POST | `/graph/snowball` | 零 LLM 引文滚雪球：`{"dois": [...]}` 或 `{"seeds": [...]}` → 后向共被引经典 + 前向最新施引（真实链接 + 诊断摘要） |
 | POST | `/fulltext/extract` | 全文深度抽表：`{"paper_keys": [...]}` 或 `{"dois": [...]}` + `columns` → 结论 + 坐标 + 核验状态 + Markdown/CSV 表格 |
+| POST | `/analyze/conflicts` | 共识/冲突雷达：`{"paper_keys"/"papers"/"dois"}` + `topic` → 共识点 + 冲突归因 + 研究空白 + 编号对照（≤8 篇、1 次调用） |
+| POST | `/analyze/factcheck` | 草稿引文体检：`{"draft_text", "paper_keys"/"papers"}` → 逐条判定 + 核验后的原文 + 统计摘要（越界编号 0 Token） |
 
 鉴权：`.env` 里 `LITFINDER_API_TOKEN` 留空时只允许本机（`127.0.0.1`）免密调用；配置后所有受保护端点必须带 `Authorization: Bearer <token>`，否则 `401`。
 
@@ -176,15 +202,23 @@ curl -X POST http://127.0.0.1:8502/graph/snowball ^
 curl -X POST http://127.0.0.1:8502/fulltext/extract ^
   -H "Authorization: Bearer <token>" -H "Content-Type: application/json" ^
   -d "{\"paper_keys\":[\"doi:10.1038/nature12373\"],\"columns\":[\"样本量\",\"核心方法\"]}"
+
+curl -X POST http://127.0.0.1:8502/analyze/conflicts ^
+  -H "Authorization: Bearer <token>" -H "Content-Type: application/json" ^
+  -d "{\"paper_keys\":[\"doi:10.1038/nature12373\",\"doi:10.1126/science.aaa1234\"],\"topic\":\"活细胞测温\"}"
+
+curl -X POST http://127.0.0.1:8502/analyze/factcheck ^
+  -H "Authorization: Bearer <token>" -H "Content-Type: application/json" ^
+  -d "{\"draft_text\":\"精度可达 0.09 K[1]，但样本量偏小[2]。\",\"paper_keys\":[\"doi:10.1038/nature12373\",\"doi:10.1126/science.aaa1234\"]}"
 ```
 
-### MCP（stdio，6 个工具）
+### MCP（stdio，8 个工具）
 
 ```bash
 .venv\Scripts\python.exe mcp_server.py
 ```
 
-暴露 `get_config` / `update_config` / `search_by_seed` / `search_by_outline` / `snowball_citations` / `extract_fulltext_evidence`，内部直接复用 FastAPI 的同一套 runner。
+暴露 `get_config` / `update_config` / `search_by_seed` / `search_by_outline` / `snowball_citations` / `extract_fulltext_evidence` / `analyze_conflicts` / `check_draft_citations`，内部直接复用 FastAPI 的同一套 runner。
 官方 `mcp` 包 1.x 为 `FastMCP`、2.x 更名为 `MCPServer`，`mcp_server.py` 做了自适应导入，两种版本都能跑（本机实测 2.3.0 / Python 3.10）。
 
 ## 自检
@@ -198,6 +232,7 @@ curl -X POST http://127.0.0.1:8502/fulltext/extract ^
 .venv\Scripts\python.exe check_m1_storage.py # SQLite 持久化 + FTS5 + 0-Token 缓存
 .venv\Scripts\python.exe check_m2_graph.py   # 零 LLM 引文滚雪球 + 共被引挖掘
 .venv\Scripts\python.exe check_m3_fulltext.py # 全文解析 + 表格还原 + 句级坐标核验
+.venv\Scripts\python.exe check_m4_analyzer.py  # 共识/冲突雷达 + 草稿引文体检
 ```
 
 ## 已知环境限制

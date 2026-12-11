@@ -196,6 +196,51 @@ async def extract_fulltext_evidence(
         return _dumps({"ok": False, "error": str(detail)})
 
 
+@server.tool()
+async def analyze_conflicts(
+    paper_keys: Optional[List[str]] = None,
+    dois: Optional[List[str]] = None,
+    papers: Optional[List[Dict[str, Any]]] = None,
+    topic: str = "",
+) -> str:
+    """学术共识/冲突雷达：≤8 篇 × ≤150 词证据合并为 1 次模型调用。
+
+    模型只输出局部编号 1..N，标题 / 年份 / DOI 由代码回填，越界编号直接过滤；
+    同输入二次调用命中本地缓存（0 Token）。返回共识点、冲突归因、研究空白与 .md 报告。
+    """
+    try:
+        payload = api.AnalyzeConflictsRequest(
+            paper_keys=list(paper_keys or []), dois=list(dois or []),
+            papers=[dict(p) for p in (papers or [])], topic=topic)
+        return _dumps(await api.analyze_conflicts(payload))
+    except Exception as exc:  # noqa: BLE001 - MCP 侧返回结构化错误而不是抛栈
+        detail = getattr(exc, "detail", None) or f"{type(exc).__name__}: {exc}"
+        return _dumps({"ok": False, "error": str(detail)})
+
+
+@server.tool()
+async def check_draft_citations(
+    draft_text: str,
+    paper_keys: Optional[List[str]] = None,
+    dois: Optional[List[str]] = None,
+    papers: Optional[List[Dict[str, Any]]] = None,
+) -> str:
+    """草稿引文体检：核查 `[1]` `[2]` 是否张冠李戴。
+
+    越界编号（如 [99]）由代码 0 Token 判「越界引用」；合法引用按篇取精准证据后合并为 1 次核验，
+    模型给的坐标一律回查 SQLite：查不到即作废，查得到则回填真实原文原句、页码与 DOI。
+    `paper_keys` / `papers` 的顺序即草稿里的 [1]..[N]。
+    """
+    try:
+        payload = api.FactCheckRequest(
+            draft_text=draft_text, paper_keys=list(paper_keys or []), dois=list(dois or []),
+            papers=[dict(p) for p in (papers or [])])
+        return _dumps(await api.analyze_factcheck(payload))
+    except Exception as exc:  # noqa: BLE001 - MCP 侧返回结构化错误而不是抛栈
+        detail = getattr(exc, "detail", None) or f"{type(exc).__name__}: {exc}"
+        return _dumps({"ok": False, "error": str(detail)})
+
+
 def main() -> None:
     transport = os.getenv("LITFINDER_MCP_TRANSPORT", "stdio").strip() or "stdio"
     print(f"[lit-finder] MCP {MCP_FLAVOR}，transport={transport}", file=sys.stderr)
