@@ -19,6 +19,7 @@ import numpy as np
 from pydantic import BaseModel, Field, ValidationError
 
 from schemas import (
+    DEFAULT_CITATION_ROLE,
     DIRECTION_COLUMN,
     NOT_MENTIONED,
     EvaluationBatch,
@@ -789,6 +790,101 @@ def _chunks(items: Sequence[PaperCandidate], size: int = 10) -> List[List[PaperC
     return [list(items[i : i + size]) for i in range(0, len(items), size)]
 
 
+# --------------------------------------------------------------------------- #
+# 0-Token 缓存（M1）：命中即跳过 LLM 请求，逐步把重复检索变成 0 token
+# --------------------------------------------------------------------------- #
+def _storage_handle(storage: Any) -> Any:
+    """显式传入的库优先；否则只认「上层已初始化」的单例，测试与冷启动不落盘。"""
+    if storage is not None:
+        return storage
+    try:
+        from core.storage import peek_storage
+
+        return peek_storage()
+    except Exception:  # noqa: BLE001 —— 本地库不可用不影响主流程
+        return None
+
+
+def _cache_bundle(task_type: str, ctx: Dict[str, Any], candidates: Sequence[Any],
+                  model_name: str) -> Dict[str, Tuple[str, str]]:
+    """{internal_id: (paper_key, cache_key)}；上下文哈希进键，改抽取列/方向即失效。"""
+    from core.storage import make_cache_key, make_paper_key
+
+    bundle: Dict[str, Tuple[str, str]] = {}
+    for candidate in candidates:
+        paper_key = make_paper_key(candidate)
+        bundle[candidate.internal_id] = (
+            paper_key, make_cache_key(task_type, paper_key, ctx, model_name))
+    return bundle
+
+
+def _cache_fetch(store: Any, keys: Dict[str, Tuple[str, str]]) -> Dict[str, Any]:
+    try:
+        return store.get_llm_cache_batch([key for _, key in keys.values()])
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[storage] 缓存读取降级：%s", exc)
+        return {}
+
+
+def _cache_write(store: Any, task_type: str, keys: Dict[str, Tuple[str, str]],
+                 evaluations: Sequence[Any], model_name: str, payload_of: Any) -> int:
+    records = []
+    for item in evaluations:
+        pair = keys.get(item.internal_id)
+        if pair is None:  # 复用命中/异常兜底的结果不重复写
+            continue
+        records.append({"cache_key": pair[1], "paper_key": pair[0], "task_type": task_type,
+                        "model_name": model_name, "payload": payload_of(item)})
+    try:
+        return store.set_llm_cache_batch(records)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[storage] 缓存写入降级：%s", exc)
+        return 0
+
+
+def _eval_payload(ev: PaperEvaluation) -> Dict[str, Any]:
+    """缓存载荷：只含分数/理由/抽表，绝不含 URL 与 DOI。"""
+    return {"relevance_score": ev.relevance_score, "relevance_reason": ev.relevance_reason,
+            "extracted": dict(ev.extracted or {})}
+
+
+def _eval_from_cache(candidate: Any, payload: Any,
+                     columns: Sequence[str]) -> Optional[PaperEvaluation]:
+    if not isinstance(payload, dict):
+        return None
+    try:
+        score = float(payload.get("relevance_score"))
+    except (TypeError, ValueError):
+        return None
+    extracted = payload.get("extracted")
+    extracted = extracted if isinstance(extracted, dict) else {}
+    return PaperEvaluation(
+        internal_id=candidate.internal_id,
+        relevance_score=score,
+        relevance_reason=str(payload.get("relevance_reason") or "（本地缓存复用的历史评估）"),
+        extracted={str(col): str(extracted.get(col) or NOT_MENTIONED) for col in columns},
+    )
+
+
+def _section_payload(ev: SectionPaperEval) -> Dict[str, Any]:
+    return {"relevance_score": ev.relevance_score, "citation_role": ev.citation_role,
+            "citation_usage": ev.citation_usage}
+
+
+def _section_from_cache(candidate: Any, section_id: str, payload: Any) -> Optional[SectionPaperEval]:
+    if not isinstance(payload, dict):
+        return None
+    try:
+        score = float(payload.get("relevance_score"))
+    except (TypeError, ValueError):
+        return None
+    return SectionPaperEval(
+        internal_id=candidate.internal_id, section_id=section_id, relevance_score=score,
+        citation_role=str(payload.get("citation_role") or DEFAULT_CITATION_ROLE),
+        citation_usage=str(payload.get("citation_usage") or ""),
+    )
+
+
 async def fine_rank_incremental(
     ranking: Ranking,
     requirement: str,
@@ -800,18 +896,51 @@ async def fine_rank_incremental(
     anchor_focus: str = "",
     ignore_context: str = "",
     reference_directions: Sequence[str] = (),
+    cache_stats: Optional[Dict[str, int]] = None,
+    storage: Any = None,
 ) -> List[ResultRow]:
     """仅对『新进入 Top N 且尚未评估』的文献补跑精排；已评估直接复用缓存。
 
     error_log：可选的失败记录列表，按 LLM 异常类型分类后追加，供 UI 诊断面板展示。
     anchor_focus / ignore_context / reference_directions：定向检索的单轴对齐信息，
     精排时一并注入，避免模型因「背景主题不同」错误扣分。
+    cache_stats / storage：M1 的 0-Token 缓存入口；未传 storage 时只用「上层已初始化」
+    的本地库，因此单测不会落盘。
     """
     targets = [c for c, _ in ranking.pairs[:top_n]]
     uncached = [c for c in targets if c.internal_id not in cache]
+
+    # —— 0-Token 缓存：只对真实 LLM 生效；离线确定性兜底绝不读写模型缓存 ——
+    store = _storage_handle(storage) if getattr(llm, "mode", "llm") == "llm" else None
+    model_name = str(getattr(llm, "model", "") or "")
+    keys: Dict[str, Tuple[str, str]] = {}
+    hits = 0
+    if store is not None and uncached:
+        ctx = {
+            "columns": [str(c) for c in columns],
+            "requirement": str(requirement or ""),
+            "anchor_focus": str(anchor_focus or ""),
+            "ignore_context": str(ignore_context or ""),
+            "reference_directions": [str(d) for d in (reference_directions or ())],
+        }
+        keys = _cache_bundle("seed_eval", ctx, uncached, model_name)
+        found = _cache_fetch(store, keys)
+        for candidate in list(uncached):
+            cached = _eval_from_cache(
+                candidate, (found.get(keys[candidate.internal_id][1]) or {}).get("payload"), columns
+            )
+            if cached is not None:
+                cache[candidate.internal_id] = cached
+                uncached.remove(candidate)
+                hits += 1
+    if cache_stats is not None:
+        cache_stats["hits"] = int(cache_stats.get("hits", 0)) + hits
+        cache_stats["misses"] = int(cache_stats.get("misses", 0)) + len(uncached)
+
     batches = _chunks(uncached, 10)
-    logger.info("精排：Top %d 篇，缓存命中 %d 篇，补跑 %d 篇（%d 批）",
-                len(targets), len(targets) - len(uncached), len(uncached), len(batches))
+    fresh: List[PaperEvaluation] = []
+    logger.info("精排：Top %d 篇，会话缓存 %d 篇，0-Token 命中 %d 篇，补跑 %d 篇（%d 批）",
+                len(targets), len(targets) - len(uncached) - hits, hits, len(uncached), len(batches))
 
     if batches:
         results = await asyncio.gather(
@@ -846,6 +975,10 @@ async def fine_rank_incremental(
             else:
                 for ev in result:
                     cache[ev.internal_id] = ev
+                    fresh.append(ev)
+
+    if store is not None and fresh:
+        _cache_write(store, "seed_eval", keys, fresh, model_name, _eval_payload)
 
     rows: List[ResultRow] = []
     for c in targets:
@@ -1507,6 +1640,8 @@ async def rank_and_assign_sections(
     per_section_cap: int = 10,
     top_n_extra: int = 4,
     error_log: Optional[List[Dict[str, Any]]] = None,
+    cache_stats: Optional[Dict[str, int]] = None,
+    storage: Any = None,
 ) -> List[SectionPaperRow]:
     """各节用自己的虚拟锚点粗排 → 分区精排 → 跨节去重 → 全局连续编号。"""
     sections = list(getattr(outline_plan, "sections", None) or [])
@@ -1552,20 +1687,68 @@ async def rank_and_assign_sections(
         for sid in list(per_section):
             per_section[sid] = [c for c in per_section[sid] if c.internal_id in keep_set]
 
-    # 分区精排（各节独立并发）
+    # 分区精排（各节独立并发）；先批量查 0-Token 缓存，命中项不再进 LLM 请求
+    store = _storage_handle(storage) if getattr(llm, "mode", "mock") == "llm" else None
+    model_name = str(getattr(llm, "model", "") or "")
+    pending: Dict[str, List[PaperCandidate]] = {
+        section.section_id: list(per_section.get(section.section_id, [])) for section in sections
+    }
+    section_keys: Dict[str, Dict[str, Tuple[str, str]]] = {}
+    prefetched: Dict[str, List[SectionPaperEval]] = {}
+    hits = 0
+    if store is not None:
+        for section in sections:
+            sid = section.section_id
+            if not pending[sid]:
+                continue
+            ctx = {
+                "topic": str(outline_plan.topic or ""),
+                "title": str(section.title or ""),
+                "writing_points": str(section.writing_points or ""),
+                "lit_preference": str(section.lit_preference or ""),
+            }
+            keys = _cache_bundle("section_eval", ctx, pending[sid], model_name)
+            section_keys[sid] = keys
+            found = _cache_fetch(store, keys)
+            remain: List[PaperCandidate] = []
+            for candidate in pending[sid]:
+                cached = _section_from_cache(
+                    candidate, sid, (found.get(keys[candidate.internal_id][1]) or {}).get("payload")
+                )
+                if cached is not None:
+                    prefetched.setdefault(sid, []).append(cached)
+                    hits += 1
+                else:
+                    remain.append(candidate)
+            pending[sid] = remain
+    if cache_stats is not None:
+        cache_stats["hits"] = int(cache_stats.get("hits", 0)) + hits
+        cache_stats["misses"] = int(cache_stats.get("misses", 0)) + sum(
+            len(items) for items in pending.values())
+
     eval_lists = await asyncio.gather(
         *[
-            _eval_section(llm, per_section.get(section.section_id, []), section, outline_plan.topic, error_log)
+            _eval_section(llm, pending[section.section_id], section, outline_plan.topic, error_log)
             for section in sections
         ],
         return_exceptions=True,
     )
     evaluated: List[SectionPaperEval] = []
+    fresh: List[SectionPaperEval] = []
     for section, result in zip(sections, eval_lists):
+        evaluated.extend(prefetched.get(section.section_id, []))
         if isinstance(result, BaseException):
             logger.warning("[section_eval] %s 异常：%s", section.section_id, result)
             continue
         evaluated.extend(result)
+        fresh.extend(result)
+
+    if store is not None and fresh:
+        for section in sections:
+            keys = section_keys.get(section.section_id) or {}
+            mine = [item for item in fresh if item.section_id == section.section_id]
+            if mine and keys:
+                _cache_write(store, "section_eval", keys, mine, model_name, _section_payload)
 
     # 跨节去重：同一篇只归属得分最高的那一节
     best_eval: Dict[str, SectionPaperEval] = {}

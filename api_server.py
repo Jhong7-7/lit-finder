@@ -42,6 +42,7 @@ from config_manager import (  # noqa: E402
     nl_to_config_patch,
 )
 from diagnostics import build_diagnosis  # noqa: E402
+from core.storage import StorageError, get_storage  # noqa: E402
 from exporters import reference_list  # noqa: E402
 from ranker import (  # noqa: E402
     Embedder,
@@ -293,14 +294,37 @@ async def undo_config() -> Dict[str, Any]:
     }
 
 
+@app.get("/storage/stats", dependencies=[Depends(require_auth)])
+async def storage_stats() -> Dict[str, Any]:
+    """本地库只读统计；库不可用时返回 available=false 而不是 500。"""
+    try:
+        store = get_storage()
+        stats = store.get_stats()
+    except StorageError as exc:
+        return {"available": False, "reason": str(exc)}
+    return {"available": True, **stats}
+
+
 # --------------------------------------------------------------------------- #
 # 检索链路（供 HTTP 与 MCP 共用）
 # --------------------------------------------------------------------------- #
+def _ensure_storage() -> None:
+    """初始化本地库单例；retrievers / ranker 通过 peek_storage() 复用它。
+
+    库不可用（只读目录、磁盘满）时静默降级：检索照常返回，只是不入库、不缓存。
+    """
+    try:
+        get_storage()
+    except StorageError as exc:
+        logger.warning("[storage] 本地库不可用，入库与 0-Token 缓存已跳过：%s", exc)
+
+
 async def run_seed_search(
     payload: SeedSearchRequest, config: Optional[EngineConfig] = None
 ) -> Dict[str, Any]:
     """种子驱动检索：召回 -> 粗排 -> LLM 结构化精排 -> URL 回填。"""
     cfg = read_env()
+    _ensure_storage()
     effective = config or manager.config
     override_warnings: List[str] = []
     if payload.top_n is not None:
@@ -354,6 +378,7 @@ async def run_seed_search(
         coarse_text = coarse_text or payload.requirement.strip() or query
         ranking = await coarse_rank(bundle.candidates, coarse_text, embedder)
         llm_errors: List[Dict[str, Any]] = []
+        cache_stats: Dict[str, int] = {}
         rows = await fine_rank_incremental(
             ranking,
             payload.requirement or query,
@@ -363,6 +388,7 @@ async def run_seed_search(
             int(effective.top_n),
             error_log=llm_errors,
             reference_directions=payload.reference_directions,
+            cache_stats=cache_stats,
         )
         backfill_urls(rows, bundle.candidates)
     except HTTPException:
@@ -384,6 +410,7 @@ async def run_seed_search(
         "candidates": len(bundle.candidates),
         "returned": len(rows),
         "results": [_row_payload(r) for r in rows],
+        "cache": {"hits": cache_stats.get("hits", 0), "misses": cache_stats.get("misses", 0)},
         "diagnostics": _diag_payload(bundle, llm_errors, cfg),
         "warnings": override_warnings,
     }
@@ -394,6 +421,7 @@ async def run_outline_search(
 ) -> Dict[str, Any]:
     """主题/大纲驱动：生成（或接收）大纲 -> 分区召回 -> 分区精排 -> 标准引文。"""
     cfg = read_env()
+    _ensure_storage()
     effective = config or manager.config
     target = payload.target_per_section
     override_warnings: List[str] = []
@@ -445,6 +473,7 @@ async def run_outline_search(
         )
         embedder = make_embedder(cfg)
         llm_errors: List[Dict[str, Any]] = []
+        cache_stats = {}
         rows = await rank_and_assign_sections(
             plan,
             bundle.candidates,
@@ -452,6 +481,7 @@ async def run_outline_search(
             llm=make_llm(cfg),
             total_limit=max(45, int(effective.top_n)),
             error_log=llm_errors,
+            cache_stats=cache_stats,
         )
     except HTTPException:
         raise
@@ -494,6 +524,7 @@ async def run_outline_search(
         "sections": grouped,
         "results": [_row_payload(r) for r in rows],
         "references": references,
+        "cache": {"hits": cache_stats.get("hits", 0), "misses": cache_stats.get("misses", 0)},
         "diagnostics": _diag_payload(bundle, llm_errors, cfg),
         "warnings": override_warnings,
     }

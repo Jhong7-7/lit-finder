@@ -28,14 +28,16 @@ ranker.py           粗排、增量精排、跨篇总结、分区精排、BibTeX
 exporters.py        GB/T 7714 与 APA 7 引文、对齐 .bib、带引文大纲 Markdown
 parser.py           上传文档双轨解析（DOI 轨道 / 正文轨道，PyMuPDF）
 report.py           选中文献报告拼装（Part1 总结 + Part2 真实链接）
+core/storage.py     SQLite 持久化 + FTS5 本地检索 + 0-Token LLM 缓存（全项目唯一写 SQL 的地方）
 diagnostics.py      诊断构建与渲染（人话摘要 + 脱敏 JSON）
-api_server.py       对外 FastAPI 服务（127.0.0.1:8502，6 个端点）
+api_server.py       对外 FastAPI 服务（127.0.0.1:8502，7 个端点）
 mcp_server.py       对外 MCP 工具壳（stdio，4 个工具）
 check_fixes.py      44 项基础回归
 check_upgrade.py    89 项增量回归（上传、参考方向、版本戳）
 check_resources.py  55 项资源抓取与总结回归
 check_outline.py    102 项分区配文献与引文回归
-check_v13.py        配置中心 + 双通道接口回归
+check_v13.py        147 项配置中心 + 双通道接口回归
+check_m1_storage.py 持久化 / FTS5 / 0-Token 缓存 / 反馈记忆回归
 ```
 
 ## 快速开始
@@ -84,6 +86,17 @@ copy .env.example .env          # 填入 LLM_API_KEY 与 OPENALEX_EMAIL
 - **AI 调参**：侧边栏「🤖 AI 调参」输一句话（如 `精排上限改20，关掉S2，加一列开源代码`）→ 走 DeepSeek `json_object` 生成增量补丁；离线或 LLM 失败时用确定性正则兜底。改完显示 `top_n: 10 → 20 | enable_s2: True → False` 与钳位提示，可用「↩️ 撤销」回退（撤销栈最多 20 步）。
 - **落盘**：非敏感运行配置写入 `engine_config.json`（已在 `.gitignore` 排除；`LITFINDER_CONFIG_PERSIST=0` 可关闭）。
 
+## 本地持久化与 0-Token 缓存（M1）
+
+新增 `core/` 包，把本地能力收成一层，**全项目只有 `core/storage.py` 出现 SQL**（`app.py` 严禁写 SQL）：
+
+- **存储**：内置 `sqlite3`，WAL 模式，文件默认 `data/litfinder.db`（`data/`、`*.db*` 已在 `.gitignore` 排除）；`LITFINDER_DB_PATH` 可覆盖，测试用 `:memory:` 或临时目录。
+- **四张表 + 版本元表**：`papers`（`paper_key` 为主键：有 DOI 用 `doi:<小写>`，否则 `title:<标准化标题>|<年份>`；已有非空字段不会被空值覆盖，尤其 `oa_pdf_url`）、`papers_fts`（FTS5 全文索引，中文/英文子串都能查）、`llm_cache`（SHA-256 键 = `task_type + paper_key + 上下文哈希 + model + temperature`）、`user_feedback`（👍/👎 长期记忆，`PRIMARY KEY (paper_key, topic_tag)`）、`meta`（`schema_version`）。
+- **0-Token 缓存**：精排前批量查缓存，**命中的文献不再进入 LLM 请求批次**，只把未命中项发出去，返回后再批量落盘。抽取列、参考方向、章节要点一改，上下文哈希变化 → 缓存自然失效并重新调用。离线确定性兜底结果**不写入**真实模型缓存。诊断里记录 `llm_cache_hits` / `llm_cache_misses`。
+- **本地检索**：侧边栏「📚 本地文献库（SQLite）」折叠区显示文献数、缓存条数、👍/👎 数、库体积，并提供 0-API 的 FTS5 检索框（特殊符号做了安全转义，绝不抛 FTS5 语法异常）与「清理 LLM 缓存」按钮（只清缓存，保留文献与赞踩）。
+- **URL 隔离**：`llm_cache.payload` 落盘前统一擦除 `http(s)://…` 与裸 DOI（`10.xxxx/…`），真实链接仍由代码层回填。
+- **降级**：库只读/磁盘满时，召回与精排照常跑，只在诊断里记一条「本地库写入已降级跳过」。
+
 ## 对外接口（v1.3）
 
 ### FastAPI（默认 `127.0.0.1:8502`）
@@ -100,6 +113,7 @@ copy .env.example .env          # 填入 LLM_API_KEY 与 OPENALEX_EMAIL
 | POST | `/config/undo` | 回退上一次配置修改 |
 | POST | `/search/seed` | 种子 DOI/标题/检索式 → 结构化结果 + 真实链接 + 诊断摘要 |
 | POST | `/search/outline` | 主题 → 大纲 + 分区配好的真实文献 + GB/T 7714 / APA 引文 |
+| GET | `/storage/stats` | 本地库只读统计（文献数 / 缓存条数 / 👍👎 / 库体积）；库不可用时返回 `available:false` |
 
 鉴权：`.env` 里 `LITFINDER_API_TOKEN` 留空时只允许本机（`127.0.0.1`）免密调用；配置后所有受保护端点必须带 `Authorization: Bearer <token>`，否则 `401`。
 
@@ -126,6 +140,7 @@ curl -X POST http://127.0.0.1:8502/search/seed ^
 .venv\Scripts\python.exe check_resources.py  # 55 项
 .venv\Scripts\python.exe check_outline.py    # 102 项
 .venv\Scripts\python.exe check_v13.py        # 配置中心 + 双通道接口
+.venv\Scripts\python.exe check_m1_storage.py # SQLite 持久化 + FTS5 + 0-Token 缓存
 ```
 
 ## 已知环境限制

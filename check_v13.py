@@ -18,6 +18,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,9 @@ from typing import Any, Dict, List
 os.environ["LLM_API_KEY"] = ""
 os.environ["LITFINDER_CONFIG_PERSIST"] = "0"
 os.environ["EMBEDDING_FORCE_LOCAL"] = "1"
+# M1 起 AppTest 会初始化本地库：指到临时目录，避免污染 data/litfinder.db
+_DB_TMP = tempfile.mkdtemp(prefix="litfinder_v13_db_")
+os.environ["LITFINDER_DB_PATH"] = os.path.join(_DB_TMP, "v13.db")
 
 from fastapi.testclient import TestClient  # noqa: E402
 from streamlit.testing.v1 import AppTest  # noqa: E402
@@ -606,7 +610,8 @@ print("\n[I] 版本戳与工程卫生")
 src = Path("app.py").read_text(encoding="utf-8")
 _version_match = re.search(r'APP_STATE_VERSION = "([^"]+)"', src)
 _version = _version_match.group(1) if _version_match else "?"
-check("APP_STATE_VERSION 已升级", _version == "2026-12-11.7", _version)
+check("APP_STATE_VERSION 已升级（≥ v1.3 的 2026-12-11.7）",
+      _version in ("2026-12-11.7", "2026-12-11.8"), _version)
 check("版本化键含 config_manager", '"config_manager"' in src)
 Requirement = Path("requirements.txt").read_text(encoding="utf-8")
 check("requirements 含 fastapi/uvicorn/mcp",
@@ -627,6 +632,7 @@ if CONFIG_FILE.exists():
     # 测试期间写入的本地配置复位为默认，避免影响后续手工验收
     ConfigManager(persist_path=CONFIG_FILE).seed({})
 
+shutil.rmtree(_DB_TMP, ignore_errors=True)  # 清掉本次测试的临时库目录
 passed = sum(1 for ok, _, _ in RESULTS if ok)
 failed = [(name, detail) for ok, name, detail in RESULTS if not ok]
 print("\n" + "=" * 60)

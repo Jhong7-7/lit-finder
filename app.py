@@ -38,6 +38,7 @@ from ranker import (  # noqa: E402
     to_bibtex,
 )
 from diagnostics import build_diagnosis, diagnose_text  # noqa: E402
+from core.storage import StorageError, get_storage, make_paper_key  # noqa: E402
 from parser import ParsedDocument, parse_document  # noqa: E402
 from report import (  # noqa: E402
     NO_LINK_TIP,
@@ -82,7 +83,7 @@ CONFIG_FILE = BASE / "engine_config.json"
 
 # 会话状态版本：改动 SearchPlan / ResultRow 结构时必须 +1，
 # 否则旧会话里的旧类实例会让新代码直接抛 AttributeError。
-APP_STATE_VERSION = "2026-12-11.7"
+APP_STATE_VERSION = "2026-12-11.8"
 # 版本不一致时需要丢弃的状态键（含控件键，避免旧输入串到新流程）
 _VERSIONED_KEYS = (
     "plan", "bundle", "ranking", "rows", "eval_cache", "feedback", "last_counts",
@@ -414,6 +415,45 @@ def get_config_manager() -> ConfigManager:
     return mgr
 
 
+def open_local_storage() -> Optional[Any]:
+    """初始化本地库单例（M1）。
+
+    retrievers / ranker 通过 `peek_storage()` 复用这个单例：只有这里建库，
+    单测与冷启动都不会落盘。数据库不可用时只降级，不影响检索。
+    """
+    try:
+        return get_storage()
+    except StorageError as exc:
+        st.session_state["storage_error"] = str(exc)
+        return None
+
+
+def sync_feedback_to_storage(storage: Optional[Any], rows: List[Any],
+                             prev: Dict[str, str], cur: Dict[str, str]) -> None:
+    """把本次 👍/👎 变化落到本地库（长期记忆），存储异常静默跳过。"""
+    if storage is None:
+        return
+    by_id = {row.internal_id: row for row in rows}
+    for iid, label in cur.items():
+        row = by_id.get(iid)
+        if row is None or prev.get(iid) == label:
+            continue
+        try:
+            storage.set_feedback(make_paper_key(row), 1 if label == "up" else -1)
+        except Exception:  # noqa: BLE001
+            return
+    for iid in prev:
+        if iid in cur:
+            continue
+        row = by_id.get(iid)
+        if row is None:
+            continue
+        try:
+            storage.set_feedback(make_paper_key(row), 0)
+        except Exception:  # noqa: BLE001
+            return
+
+
 def sync_widgets_from_config(ec: EngineConfig) -> None:
     """AI / 撤销生效后，把新配置写回各控件键。
 
@@ -471,6 +511,13 @@ cfg = read_config()
 ec_manager = get_config_manager()
 drain_ai_pending(ec_manager, cfg)
 ec: EngineConfig = ec_manager.config
+storage = open_local_storage()
+stats_local: Dict[str, Any] = {}
+if storage is not None:
+    try:
+        stats_local = storage.get_stats()
+    except Exception:  # noqa: BLE001
+        stats_local = {}
 embedder = make_embedder(cfg)
 columns: List[str] = [line.strip() for line in str(st.session_state["cols_area"]).splitlines() if line.strip()]
 
@@ -592,6 +639,55 @@ with st.sidebar:
         )
     else:
         st.success(f"Embedding：{cfg['emb_model']} @ {cfg['emb_base']}")
+
+    st.markdown("---")
+    with st.expander("📚 本地文献库（SQLite）", expanded=False):
+        if storage is None:
+            st.warning(
+                "本地库不可用（"
+                + str(st.session_state.get("storage_error") or "初始化失败")
+                + "）：入库与 0-Token 缓存已降级跳过，其余功能不受影响。"
+            )
+        else:
+            lc1, lc2 = st.columns(2)
+            lc1.metric("文献", int(stats_local["papers_count"]))
+            lc2.metric("缓存条目", int(stats_local["llm_cache_count"]))
+            lc1.metric("👍 收藏", int(stats_local["liked_count"]))
+            lc2.metric("👎 屏蔽", int(stats_local["disliked_count"]))
+            st.caption(f"库体积 {stats_local['db_size_kb']} KB ｜ {storage.db_path}")
+
+            local_q = st.text_input(
+                "本地 FTS5 检索（0 API 调用）",
+                key="local_q",
+                placeholder="如 nanodiamond thermometry",
+            )
+            if str(local_q).strip():
+                hits_local = []
+                try:
+                    hits_local = storage.search_local_fts(str(local_q).strip(), 8)
+                except Exception as exc:  # noqa: BLE001
+                    st.caption(f"本地检索降级：{type(exc).__name__}")
+                if not hits_local:
+                    st.caption("本地库暂无匹配：换关键词，或先跑一次检索把文献入库。")
+                for item in hits_local:
+                    link = item.get("landing_url") or (
+                        f"https://doi.org/{item['doi']}" if item.get("doi") else ""
+                    )
+                    meta = " · ".join(
+                        part for part in (str(item.get("year") or "—"),
+                                          str(item.get("journal") or "")) if part
+                    )
+                    title = str(item.get("title") or "")[:70]
+                    st.markdown(f"- [{title}]({link})" if link else f"- {title}")
+                    st.caption(meta or item.get("snippet") or "")
+
+            if st.button("清理 LLM 缓存", key="btn_clear_cache"):
+                try:
+                    removed = storage.clear_llm_cache()
+                    st.success(f"已清理 {removed} 条缓存（文献与 👍/👎 保留）")
+                    stats_local = storage.get_stats()
+                except Exception as exc:  # noqa: BLE001
+                    st.warning(f"清理失败：{type(exc).__name__}")
 
     if st.button("重置会话"):
         for key in list(st.session_state.keys()):
@@ -888,6 +984,7 @@ if st.session_state["stage"] >= 2 and st.session_state.get("plan") is not None:
         plan.extraction_columns = eval_columns
 
         llm_errors: List[Dict[str, Any]] = []
+        cache_stats: Dict[str, int] = {}
         try:
             with st.spinner("召集中（OpenAlex / S2 / PubMed，单路失败自动降级）…"):
                 bundle = asyncio.run(
@@ -926,6 +1023,7 @@ if st.session_state["stage"] >= 2 and st.session_state.get("plan") is not None:
                         anchor_focus=_plan_get(plan, "anchor_focus", ""),
                         ignore_context=_plan_get(plan, "ignore_context", ""),
                         reference_directions=plan_dirs,
+                        cache_stats=cache_stats,
                     )
                 )
             backfill_urls(rows, bundle.candidates)
@@ -941,7 +1039,10 @@ if st.session_state["stage"] >= 2 and st.session_state.get("plan") is not None:
             st.session_state["feedback"] = {}
             st.session_state["eval_columns"] = eval_columns
             st.session_state["last_counts"] = bundle.raw_counts
-            st.session_state["diag"] = build_diagnosis(bundle=bundle, llm_errors=llm_errors)
+            diag = build_diagnosis(bundle=bundle, llm_errors=llm_errors)
+            diag["llm_cache_hits"] = int(cache_stats.get("hits", 0))
+            diag["llm_cache_misses"] = int(cache_stats.get("misses", 0))
+            st.session_state["diag"] = diag
             st.session_state["stage"] = 3
             st.rerun()
 
@@ -1003,15 +1104,32 @@ if (
                 key="sort_by",
             )
         shown = [r for r in rows if r.relevance_score >= min_score]
+        # 历史 👎 温和降权（-0.3 分，不改变量级，只把「你以为不相关」的往下压一格）
+        history: Dict[str, int] = {}
+        if storage is not None:
+            try:
+                history = storage.get_all_feedback()
+            except Exception:  # noqa: BLE001
+                history = {}
+        soften = {make_paper_key(r): 1 for r in shown if history.get(make_paper_key(r)) == -1}
+        if soften:
+            st.caption(
+                f"提示：{len(soften)} 篇你曾标记「不相关」，已按历史记忆温和降权（仍然保留在表里，可再次点赞纠正）。"
+            )
+
+        def _soft(row: Any) -> float:
+            return 0.3 if make_paper_key(row) in soften else 0.0
+
         if sort_by.startswith("相关度"):
-            shown.sort(key=lambda r: (-r.relevance_score, -r.rerank_score))
+            shown.sort(key=lambda r: (-(r.relevance_score - _soft(r)), -r.rerank_score))
         elif sort_by.startswith("Rocchio"):
-            shown.sort(key=lambda r: -r.rerank_score)
+            shown.sort(key=lambda r: -(r.rerank_score - _soft(r)))
         else:
-            shown.sort(key=lambda r: -r.coarse_score)
+            shown.sort(key=lambda r: -(r.coarse_score - _soft(r)))
 
         edited = pd.DataFrame()
         new_fb: Dict[str, str] = {}
+        prev_fb: Dict[str, str] = dict(st.session_state.get("feedback") or {})
 
         if not shown:
             st.warning(
@@ -1027,6 +1145,18 @@ if (
             df.insert(0, "👎", pd.Series([feedback.get(r.internal_id) == "down" for r in shown], dtype="bool"))
             df.insert(0, "👍", pd.Series([feedback.get(r.internal_id) == "up" for r in shown], dtype="bool"))
             df.insert(0, "导出", pd.Series([True] * len(shown), dtype="bool"))
+            # 历史记忆列：只读展示，不参与勾选（👍 收藏过就标出来）
+            df.insert(
+                1,
+                "记忆",
+                pd.Series(
+                    [
+                        "⭐ 历史收藏" if history.get(make_paper_key(r)) == 1 else ""
+                        for r in shown
+                    ],
+                    dtype="object",
+                ),
+            )
             for box in ("导出", "👍", "👎"):
                 df[box] = df[box].astype(bool)
 
@@ -1063,6 +1193,14 @@ if (
                     elif down and not up:
                         new_fb[row.internal_id] = "down"
             st.session_state["feedback"] = new_fb
+            # 长期记忆：本次 👍/👎 变化同步落本地库，下次会话仍认得这篇
+            if new_fb != prev_fb:
+                sync_feedback_to_storage(storage, shown, prev_fb, new_fb)
+                if storage is not None:
+                    try:
+                        history = storage.get_all_feedback()
+                    except Exception:  # noqa: BLE001
+                        pass
 
             c1, c2 = st.columns([1, 3])
             with c1:
@@ -1368,6 +1506,7 @@ if st.session_state.get("mode") == "outline" and st.session_state["stage"] >= 2:
                     ec.require_abstract = bool(of_abs)
                     filters: Dict[str, object] = ec.hard_filters()
                     llm_errors: List[Dict[str, Any]] = []
+                    cache_stats: Dict[str, int] = {}
                     try:
                         with st.spinner("分区召回（OpenAlex 每节 1~2 次 + PubMed/S2 全局补漏）…"):
                             outline_bundle = asyncio.run(
@@ -1392,6 +1531,7 @@ if st.session_state.get("mode") == "outline" and st.session_state["stage"] >= 2:
                                     llm=make_llm(cfg),
                                     total_limit=45,
                                     error_log=llm_errors,
+                                    cache_stats=cache_stats,
                                 )
                             )
                     except Exception as exc:  # noqa: BLE001
@@ -1403,9 +1543,12 @@ if st.session_state.get("mode") == "outline" and st.session_state["stage"] >= 2:
                         st.session_state["outline_bundle"] = outline_bundle
                         st.session_state["outline_rows"] = outline_rows
                         st.session_state["outline_counts"] = outline_bundle.raw_counts
-                        st.session_state["outline_diag"] = build_diagnosis(
+                        outline_diag = build_diagnosis(
                             bundle=outline_bundle, llm_errors=llm_errors
                         )
+                        outline_diag["llm_cache_hits"] = int(cache_stats.get("hits", 0))
+                        outline_diag["llm_cache_misses"] = int(cache_stats.get("misses", 0))
+                        st.session_state["outline_diag"] = outline_diag
                         st.session_state["stage"] = 3
                         st.rerun()
 

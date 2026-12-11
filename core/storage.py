@@ -1,0 +1,360 @@
+"""SQLite 持久化与 0-Token 缓存层（M1）。
+
+红线：① 零重型依赖，仅 sqlite3（WAL + FTS5）；② 单向分层，全项目只有这里出现 SQL；
+③ URL 绝对隔离，落盘前擦 URL 与裸 DOI；④ 测试隔离，默认库在 data/，测试传临时路径或 :memory:。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+from typing import Any, Dict, List, Optional, Sequence
+
+SCHEMA_VERSION = "1"
+DEFAULT_DB_PATH = "data/litfinder.db"
+
+_DOI_PREFIX = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.I)
+_URL_RE = re.compile(r"https?://\S+")
+_BARE_DOI_RE = re.compile(r"\b10\.\d{4,9}/[^\s,;)\]]+")
+_DOI_TEXT_RE = re.compile(r"\bdoi:\s*10\.\d+/[^\s,;)\]]+", re.I)
+_TITLE_NOISE = re.compile(r"[^0-9a-z\u4e00-\u9fff]+")
+_FTS_TOKEN = re.compile(r"[0-9A-Za-z\u4e00-\u9fff][0-9A-Za-z\u4e00-\u9fff\-_.]*")
+_TS = "%Y-%m-%dT%H:%M:%SZ"
+
+_DDL = """
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS papers(paper_key TEXT PRIMARY KEY, doi TEXT, title TEXT, year INTEGER,
+  journal TEXT, authors_json TEXT, abstract TEXT, cited_by_count INTEGER DEFAULT 0,
+  landing_url TEXT, oa_pdf_url TEXT, source TEXT, updated_at TEXT);
+CREATE INDEX IF NOT EXISTS idx_papers_doi ON papers(doi); CREATE INDEX IF NOT EXISTS idx_papers_updated ON papers(updated_at);
+CREATE TABLE IF NOT EXISTS llm_cache(cache_key TEXT PRIMARY KEY, paper_key TEXT, task_type TEXT,
+  model_name TEXT, payload_json TEXT, created_at TEXT);
+CREATE INDEX IF NOT EXISTS idx_llm_cache_paper ON llm_cache(paper_key); CREATE INDEX IF NOT EXISTS idx_llm_cache_created ON llm_cache(created_at);
+CREATE TABLE IF NOT EXISTS user_feedback(paper_key TEXT NOT NULL, topic_tag TEXT NOT NULL
+  DEFAULT 'global', label INTEGER NOT NULL, updated_at TEXT, PRIMARY KEY (paper_key, topic_tag));
+CREATE VIRTUAL TABLE IF NOT EXISTS papers_fts USING fts5(paper_key UNINDEXED, title, abstract);
+"""
+# 已有值优先：ON CONFLICT 右联的裸列名是「库里旧值」，excluded 是「本次新值」。
+_UPSERT = """
+INSERT INTO papers(paper_key, doi, title, year, journal, authors_json, abstract,
+  cited_by_count, landing_url, oa_pdf_url, source, updated_at)
+VALUES(:paper_key, :doi, :title, :year, :journal, :authors_json, :abstract,
+  :cited_by_count, :landing_url, :oa_pdf_url, :source, :updated_at)
+ON CONFLICT(paper_key) DO UPDATE SET
+  doi = COALESCE(NULLIF(excluded.doi, ''), doi), title = COALESCE(NULLIF(excluded.title, ''), title),
+  year = COALESCE(excluded.year, year), journal = COALESCE(NULLIF(excluded.journal, ''), journal),
+  authors_json = CASE WHEN excluded.authors_json IN ('', '[]') THEN authors_json
+    ELSE excluded.authors_json END, abstract = COALESCE(NULLIF(excluded.abstract, ''), abstract),
+  cited_by_count = MAX(COALESCE(cited_by_count, 0), COALESCE(excluded.cited_by_count, 0)),
+  landing_url = COALESCE(NULLIF(excluded.landing_url, ''), landing_url),
+  oa_pdf_url = COALESCE(NULLIF(excluded.oa_pdf_url, ''), oa_pdf_url),
+  source = COALESCE(NULLIF(excluded.source, ''), source), updated_at = excluded.updated_at
+"""
+
+
+class StorageError(RuntimeError):
+    """存储层异常（只读 / 锁表 / 磁盘满），调用方应降级而非中断主流程。"""
+
+
+def _get(obj: Any, name: str, default: Any = None) -> Any:
+    return obj.get(name, default) if isinstance(obj, dict) else getattr(obj, name, default)
+
+
+def normalize_doi(doi: Any) -> str:
+    text = _DOI_PREFIX.sub("", str(doi or "").strip()).strip().lower()
+    return "" if text in ("", "none", "null") else text
+
+
+def normalize_title(title: Any) -> str:
+    return _TITLE_NOISE.sub("", str(title or "").lower())
+
+
+def make_paper_key(paper: Any) -> str:
+    doi = normalize_doi(_get(paper, "doi"))
+    if doi:
+        return f"doi:{doi}"
+    title = normalize_title(_get(paper, "title"))
+    return f"title:{title}|{_get(paper, 'year') or ''}" if title else ""
+
+
+def make_cache_key(task_type: str, paper_key: str, context_obj: Optional[dict],
+                   model_name: str, temperature: float = 0.0) -> str:
+    blob = json.dumps({"task": str(task_type), "paper": str(paper_key),
+                       "context": context_obj or {}, "model": str(model_name),
+                       "temperature": round(float(temperature or 0.0), 4)},
+                      sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _scrub(text: Any) -> str:
+    """擦除 URL、`doi:` 前缀写法与裸 DOI；宁可多擦一句，也不让标识符进缓存。"""
+    cleaned = _DOI_TEXT_RE.sub("[DOI 已移除]", _URL_RE.sub("[链接已移除]", str(text)))
+    return _BARE_DOI_RE.sub("[DOI 已移除]", cleaned)
+
+
+def _scrub_obj(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return _scrub(obj)
+    if isinstance(obj, list):
+        return [_scrub_obj(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _scrub_obj(v) for k, v in obj.items()}
+    return obj
+
+
+def _fts_terms(query: str, limit: int = 6) -> List[str]:
+    # 只保留字母/数字/汉字词元，天然规避 `- ( ) : " *` 等 FTS5 语法符号
+    terms: List[str] = []
+    for raw in _FTS_TOKEN.findall(str(query or "")):
+        token = raw.strip("-._")
+        if len(token) >= 2 and token not in terms:
+            terms.append(token)
+        if len(terms) >= limit:
+            break
+    return terms
+
+
+def _like_escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
+    data, text = dict(row), str(dict(row).get("abstract") or "")
+    try:
+        data["authors"] = json.loads(data.get("authors_json") or "[]")
+    except json.JSONDecodeError:
+        data["authors"] = []
+    data["snippet"] = text[:180] + ("…" if len(text) > 180 else "")
+    return data
+
+
+class LitStorage:
+
+    def __init__(self, db_path: Optional[str] = None) -> None:
+        raw = (db_path or os.getenv("LITFINDER_DB_PATH", "") or DEFAULT_DB_PATH).strip()
+        self.db_path = raw or DEFAULT_DB_PATH
+        self._lock, self._closed = threading.RLock(), False
+        if self.db_path != ":memory:":
+            os.makedirs(os.path.dirname(os.path.abspath(self.db_path)), exist_ok=True)
+        try:
+            self._conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=10.0)
+            self._conn.row_factory = sqlite3.Row
+            for pragma in ("journal_mode=WAL", "synchronous=NORMAL", "busy_timeout=5000"):
+                self._conn.execute(f"PRAGMA {pragma}")
+            self._init_schema()
+        except sqlite3.Error as exc:
+            raise StorageError(f"本地库初始化失败（{self.db_path}）：{exc}") from exc
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            self._conn.executescript(_DDL)
+            self._conn.execute("INSERT INTO meta(key, value) VALUES('schema_version', ?)"
+                               " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                               (SCHEMA_VERSION,))
+            self._conn.commit()  # 建表 + 版本戳入库
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            try:
+                self._conn.close()
+            except sqlite3.Error:
+                pass  # 重复 close 直接忽略
+
+    def upsert_papers(self, papers: Sequence[Any]) -> int:
+        """批量幂等写入并同步 FTS；空值不覆盖已有值（尤其 oa_pdf_url）。"""
+        rows = []
+        for paper in papers or []:
+            key = make_paper_key(paper)
+            if not key:
+                continue
+            rows.append({"paper_key": key, "doi": normalize_doi(_get(paper, "doi")),
+                         "title": str(_get(paper, "title") or "").strip(),
+                         "year": _get(paper, "year"),
+                         "journal": str(_get(paper, "journal") or "").strip(),
+                         "authors_json": json.dumps(
+                             [str(a) for a in (_get(paper, "authors") or [])], ensure_ascii=False),
+                         "abstract": str(_get(paper, "abstract") or ""),
+                         "cited_by_count": int(_get(paper, "cited_by_count") or 0),
+                         "landing_url": str(_get(paper, "landing_url") or ""),
+                         "oa_pdf_url": str(_get(paper, "oa_pdf_url") or ""),
+                         "source": str(_get(paper, "source") or ""), "updated_at": time.strftime(_TS, time.gmtime())})
+        if not rows:
+            return 0
+        with self._lock:
+            try:
+                self._conn.executemany(_UPSERT, rows)
+                # 同批可能出现同一 paper_key 两次（DOI 写法不同），FTS 必须按「库内最终值」建索引
+                for key in dict.fromkeys(row["paper_key"] for row in rows):
+                    final = self._conn.execute(
+                        "SELECT title, abstract FROM papers WHERE paper_key = ?", (key,)).fetchone()
+                    self._conn.execute("DELETE FROM papers_fts WHERE paper_key = ?", (key,))
+                    if final and (final["title"] or final["abstract"]):
+                        self._conn.execute("INSERT INTO papers_fts(paper_key, title, abstract)"
+                                           " VALUES(?, ?, ?)",
+                                           (key, final["title"], final["abstract"]))
+                self._conn.commit()
+            except sqlite3.Error as exc:
+                self._conn.rollback()
+                raise StorageError(f"写入 papers 失败：{exc}") from exc
+        return len(rows)
+
+    def search_local_fts(self, query: str, limit: int = 20) -> List[Dict[str, Any]]:
+        """0-API 本地检索；特殊符号不会抛 FTS5 语法异常（空结果先 AND 再 OR，最后 LIKE）。"""
+        terms = _fts_terms(query)
+        limit = max(1, min(int(limit or 20), 100))
+        with self._lock:
+            for join in (" AND ", " OR "):
+                try:
+                    cur = self._conn.execute(
+                        "SELECT p.* FROM papers_fts JOIN papers p"
+                        " ON p.paper_key = papers_fts.paper_key"
+                        " WHERE papers_fts MATCH ? ORDER BY bm25(papers_fts) LIMIT ?",
+                        (join.join(f'"{t}"' for t in terms), limit)) if terms else None
+                    found = [_row_to_dict(r) for r in cur.fetchall()] if cur else []
+                except sqlite3.Error:
+                    break  # 分词/语法异常 → 直接落 LIKE 兜底
+                if found:
+                    return found
+            like = f"%{_like_escape(str(query or '').strip())}%"
+            cur = self._conn.execute(
+                "SELECT * FROM papers WHERE title LIKE ? ESCAPE '\\'"
+                " OR abstract LIKE ? ESCAPE '\\' ORDER BY cited_by_count DESC LIMIT ?",
+                (like, like, limit))
+            return [_row_to_dict(r) for r in cur.fetchall()]
+
+    def get_llm_cache_batch(self, cache_keys: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+        keys = [str(k) for k in cache_keys or [] if k]
+        hits: Dict[str, Dict[str, Any]] = {}
+        with self._lock:
+            for start in range(0, len(keys), 400):
+                chunk = keys[start:start + 400]
+                marks = ",".join("?" * len(chunk))
+                for row in self._conn.execute(
+                        f"SELECT * FROM llm_cache WHERE cache_key IN ({marks})", chunk).fetchall():
+                    try:
+                        payload = json.loads(row["payload_json"] or "{}")
+                    except json.JSONDecodeError:
+                        continue
+                    hits[row["cache_key"]] = {"payload": payload, "paper_key": row["paper_key"],
+                                              "task_type": row["task_type"],
+                                              "model_name": row["model_name"], "created_at": row["created_at"]}
+        return hits
+
+    def set_llm_cache_batch(self, records: Sequence[Dict[str, Any]]) -> int:
+        """写缓存；payload 落盘前统一擦除 URL 与裸 DOI（红线 ③）。"""
+        rows = []
+        for record in records or []:
+            key = str(record.get("cache_key") or "")
+            if not key or record.get("payload") is None:
+                continue
+            rows.append((key, str(record.get("paper_key") or ""),
+                         str(record.get("task_type") or ""), str(record.get("model_name") or ""),
+                         json.dumps(_scrub_obj(record["payload"]), ensure_ascii=False),
+                         str(record.get("created_at") or time.strftime(_TS, time.gmtime()))))
+        if not rows:
+            return 0
+        with self._lock:
+            try:
+                self._conn.executemany(
+                    "INSERT OR REPLACE INTO llm_cache(cache_key, paper_key, task_type,"
+                    " model_name, payload_json, created_at) VALUES(?, ?, ?, ?, ?, ?)", rows)
+                self._conn.commit()
+            except sqlite3.Error as exc:
+                self._conn.rollback()
+                raise StorageError(f"写入 llm_cache 失败：{exc}") from exc
+        return len(rows)
+
+    def clear_llm_cache(self) -> int:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM llm_cache")
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    def purge_expired_cache(self, ttl_days: int = 90) -> int:
+        cutoff = time.strftime(_TS, time.gmtime(time.time() - max(0, int(ttl_days)) * 86400))
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM llm_cache WHERE created_at < ?", (cutoff,))
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    def set_feedback(self, paper_key: str, label: int, topic_tag: str = "global") -> None:
+        key, tag = str(paper_key or ""), str(topic_tag or "global").strip() or "global"
+        if not key:
+            return
+        with self._lock:
+            if int(label) == 0:  # 0 = 取消标记
+                self._conn.execute("DELETE FROM user_feedback WHERE paper_key = ? AND topic_tag = ?",
+                                   (key, tag))
+            else:
+                self._conn.execute(
+                    "INSERT INTO user_feedback(paper_key, topic_tag, label, updated_at)"
+                    " VALUES(?, ?, ?, ?) ON CONFLICT(paper_key, topic_tag) DO UPDATE SET"
+                    " label = excluded.label, updated_at = excluded.updated_at",
+                    (key, tag, 1 if int(label) > 0 else -1, time.strftime(_TS, time.gmtime())))
+            self._conn.commit()
+
+    def get_all_feedback(self, topic_tag: Optional[str] = None) -> Dict[str, int]:
+        sql, args = ("SELECT paper_key, label FROM user_feedback", ())
+        if topic_tag:
+            sql, args = (sql + " WHERE topic_tag = ?", (topic_tag,))
+        with self._lock:
+            return {r["paper_key"]: int(r["label"]) for r in self._conn.execute(sql, args).fetchall()}
+
+    def get_stats(self) -> Dict[str, Any]:
+        with self._lock:
+            papers = self._scalar("SELECT COUNT(*) FROM papers")
+            cached = self._scalar("SELECT COUNT(*) FROM llm_cache")
+            accepted = self._scalar("SELECT COUNT(*) FROM user_feedback WHERE label > 0")
+            rejected = self._scalar("SELECT COUNT(*) FROM user_feedback WHERE label < 0")
+            size = round(self._scalar("PRAGMA page_count") * self._scalar("PRAGMA page_size") / 1024, 1)
+            if self.db_path != ":memory:":
+                size = 0.0
+                for suffix in ("", "-wal", "-shm"):
+                    try:
+                        size += os.path.getsize(self.db_path + suffix)
+                    except OSError:
+                        continue
+                size = round(size / 1024, 1)
+            return {"papers_count": papers, "llm_cache_count": cached, "liked_count": accepted,
+                    "disliked_count": rejected, "db_size_kb": size,
+                    "schema_version": SCHEMA_VERSION, "db_path": self.db_path}
+
+    def _scalar(self, sql: str) -> int:
+        row = self._conn.execute(sql).fetchone()
+        return int(row[0]) if row else 0  # 空表返回 0
+
+
+_SINGLETON: Optional[LitStorage] = None
+_SINGLETON_LOCK = threading.Lock()
+
+
+def get_storage(db_path: Optional[str] = None) -> LitStorage:
+    """进程级单例；传入路径（含 :memory:）时不走单例，便于测试隔离。"""
+    global _SINGLETON
+    if db_path is not None:
+        return LitStorage(db_path)
+    with _SINGLETON_LOCK:
+        if _SINGLETON is None or _SINGLETON._closed:
+            _SINGLETON = LitStorage()
+        return _SINGLETON
+
+
+def peek_storage() -> Optional[LitStorage]:
+    """只返回「上层已初始化」的单例，绝不建库 —— 测试与冷启动都不会落盘。"""
+    store = _SINGLETON
+    return None if store is None or store._closed else store
+
+
+def reset_storage_singleton() -> None:
+    """测试用：丢弃单例（下次 get_storage() 重新打开）。"""
+    global _SINGLETON
+    with _SINGLETON_LOCK:
+        if _SINGLETON is not None:
+            _SINGLETON.close()
+        _SINGLETON = None

@@ -167,6 +167,31 @@ class Diagnostics:
 _NULL_DIAG = Diagnostics(enabled=False)
 
 
+def _persist_papers(
+    papers: Sequence[Any], diag: Optional[Diagnostics] = None, note: str = "已写入本地文献库"
+) -> int:
+    """把候选静默写入本地库（M1）。
+
+    只在「上层已经初始化过本地库」时动手（`peek_storage()` 不建库），
+    因此单测与冷启动都不会落盘；数据库只读/锁表/磁盘满时仅记诊断并降级跳过，
+    绝不让存储层的问题中断检索主流程。
+    """
+    try:
+        from core.storage import peek_storage
+
+        store = peek_storage()
+        if store is None:
+            return 0
+        written = store.upsert_papers(list(papers))
+    except Exception as exc:  # noqa: BLE001 —— 存储层任何异常都不得影响检索
+        logger.warning("[storage] 本地库写入失败，已跳过：%s", exc)
+        if diag is not None:
+            diag.note(f"本地库写入已降级跳过（{type(exc).__name__}）")
+        return 0
+    if diag is not None and written:
+        diag.note(f"{note} {written} 篇")
+    return written
+
 
 # --------------------------------------------------------------------------- #
 # 工具函数
@@ -1117,6 +1142,7 @@ async def retrieve_all(
         }
         all_raw = kw + cites + refs + s2_rec + s2_kw + pm
         candidates, dedup_stats = dedupe_and_filter(all_raw, filters)
+        _persist_papers(candidates, diag)
 
         failed = [r for r in diag.records if not r.ok and not r.skipped]
         if failed:
@@ -1455,6 +1481,23 @@ async def fetch_paper_resources(
             }
         else:
             out[pair[0]] = pair[1]
+
+    # Unpaywall 补全出的 pdf_url / landing_url 写回本地库：
+    # 下次同一篇命中缓存即可直接带出真实链接，无需重复请求。
+    by_id = {c.internal_id: c for c in candidates}
+    enriched: List[Dict[str, Any]] = []
+    for iid, info in out.items():
+        cand = by_id.get(iid)
+        if cand is None:
+            continue
+        enriched.append({
+            "doi": cand.doi, "title": cand.title, "year": cand.year, "journal": cand.journal,
+            "authors": cand.authors, "abstract": cand.abstract, "source": cand.source,
+            "cited_by_count": cand.cited_by_count,
+            "landing_url": info.get("landing_url") or cand.landing_url,
+            "oa_pdf_url": info.get("pdf_url") or cand.oa_pdf_url,
+        })
+    _persist_papers(enriched, sink, note="已回写资源链接到本地库")
     return out
 
 
@@ -1628,6 +1671,7 @@ async def retrieve_by_outline(
 
     all_raw = per_section + list(pm) + list(s2_hits)
     candidates, dedup_stats = dedupe_and_filter(all_raw, base_filters)
+    _persist_papers(candidates, sink)
 
     failed = [r for r in sink.records if not r.ok and not r.skipped]
     if failed:

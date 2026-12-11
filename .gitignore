@@ -27,6 +27,13 @@ exports/
 # 配置中心落盘文件（本机运行参数，随环境而变，不入库）
 engine_config.json
 
+# 本地 SQLite 持久化库（M1）：运行期数据，含用户检索痕迹，严禁入库
+data/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+
 # 编辑器
 .vscode/
 .idea/
