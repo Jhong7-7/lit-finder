@@ -30,9 +30,11 @@ parser.py           上传文档双轨解析（DOI 轨道 / 正文轨道，PyMuP
 report.py           选中文献报告拼装（Part1 总结 + Part2 真实链接）
 core/storage.py     SQLite 持久化 + FTS5 本地检索 + 0-Token LLM 缓存 + 引文图谱边缓存（全项目唯一写 SQL 的地方）
 core/graph.py       零 LLM 引文滚雪球：后向共被引 + 前向施引 + 图谱边缓存复用
+core/fulltext.py    确定性全文解析：PyMuPDF 切章节段落 + pdfplumber 还原三线表（0 LLM）
+core/local_rag.py   本地证据路由器：FTS5 + 哈希向量 + 章节先验，硬预算截断（0 LLM）
 diagnostics.py      诊断构建与渲染（人话摘要 + 脱敏 JSON）
-api_server.py       对外 FastAPI 服务（127.0.0.1:8502，8 个端点）
-mcp_server.py       对外 MCP 工具壳（stdio，4 个工具）
+api_server.py       对外 FastAPI 服务（127.0.0.1:8502，9 个端点）
+mcp_server.py       对外 MCP 工具壳（stdio，6 个工具）
 check_fixes.py      44 项基础回归
 check_upgrade.py    89 项增量回归（上传、参考方向、版本戳）
 check_resources.py  55 项资源抓取与总结回归
@@ -40,6 +42,7 @@ check_outline.py    102 项分区配文献与引文回归
 check_v13.py        147 项配置中心 + 双通道接口回归
 check_m1_storage.py 持久化 / FTS5 / 0-Token 缓存 / 反馈记忆回归
 check_m2_graph.py   引文滚雪球：共被引排序 / 前向交集 / 0 LLM / 缓存复用 / 降级 / UI 与 API
+check_m3_fulltext.py 全文解析 / 表格还原 / 句级坐标核验 / 临时 PDF 清理 / 0 LLM 路由
 ```
 
 ## 快速开始
@@ -113,7 +116,33 @@ copy .env.example .env          # 填入 LLM_API_KEY 与 OPENALEX_EMAIL
 
 UI：Step 3（以文找文 / 主题大纲两种模式的导出区）都有「🕸️ 零成本引文滚雪球（挖共被引经典 & 最新追踪）」按钮 —— 优先用表格勾选的文献（≤10 篇），未勾选则自动取 Top 5 并在提示里说明；结果存 `session_state` 不随交互丢失，分「共被引经典 / 最新前沿」两个子标签页展示角色标签、关联强度（如「被 3/5 篇种子共引」）、年份、被引、真实 DOI / OA PDF 链接，底部可直接复制 GB/T 7714 / APA 引文或下载 `.bib`。
 
-## 对外接口（v1.4）
+## 全文解析与句级溯源（M3）
+
+**`core/fulltext.py`（≤350 行）· 确定性解析，0 次模型调用**
+
+- **三种输入**：本地路径 / `bytes` 字节流 / `http(s)` OA PDF 链接；远程链接流式下载，超过 `max_download_mb`（默认 20MB）或超时（默认 15s）立刻中止。
+- **临时文件必删**：下载与上传的 PDF 都写系统临时目录，`finally` 里无条件 `os.remove` 自动删除临时文件（成功、失败、超限三条路径都会走到），随后 `gc.collect()`；**服务器上不会堆积半成品 PDF**。
+- **章节状态机**：正则匹配中英文标题（Abstract / Introduction / Methods / Results / Discussion / Conclusion 及中文写法），遇到 `References` 立即停止入库 —— 参考文献列表绝不污染证据路由。
+- **坐标生成**：每个 ≥40 字的自然段得到唯一 `coord_ref = p{页码}#{段序}`（都从 1 起），断词连字符与页眉页脚噪声在切段前清洗。
+- **表格还原**：pdfplumber 串行扫非参考文献页，只保留 ≥2 行且 ≥2 列的表格，输出标准 Markdown + CSV，编号 `T1/T2…`，并通过同页 `Table X` 自动捕获 caption；单页异常只降级并记 warning。
+
+**`core/local_rag.py`（≤250 行）· 本地证据路由，0 次模型调用**
+
+- 混合打分 = FTS5 关键词命中 + 本地哈希向量余弦（复用 `ranker.Embedder` 的本地实现，不可用时回退 Jaccard）+ 章节先验（「样本/方法/模型」抬 methods，「指标/AUC/P 值/结果」抬 results）。
+- 表格按 caption + 表头词元重合度取 Top N。
+- **硬预算**：按得分装填证据，单篇总词数严格 ≤ `max_words`（默认 700），单段超预算直接按词边界截断 —— 下游 Token 成本从源头锁死。
+
+**Tier-2 深度抽表（`ranker.deep_extract_with_provenance`）**
+
+- **硬保护**：单批最多 5 篇，超出自动截断并记诊断。
+- 逐篇检查 `has_fulltext`：未解析且有上传 PDF / `oa_pdf_url` 时自动调用解析器；无任何 PDF 则降级用摘要，坐标记为 `abstract#1` 并标 `source_type="abstract_fallback"`。
+- 送模型的只有 `[p4#2]` / `[T1]` 标签 + 证据正文，**URL 与裸 DOI 一律擦成占位符**；模型按列返回 `{"value","evidence_ref"}`。
+- **防幻觉核验**：逐条 `get_evidence_by_ref` 回查 SQLite —— 编造的坐标直接清空并标 `verified=false`，通过的坐标从数据库回填**真实原文原句 + 页码 + 章节**。
+- 走 `llm_cache`（`task_type="deep_fulltext_eval"`），同文献 + 同列 + 同证据二次触发 **0 Token**；离线确定性兜底不写真实缓存。
+
+UI：Step 3（两种模式）新增「🔬 全文深度抽表与句级溯源（限勾选 ≤5 篇）」，折叠区可为无 OA 的文献临时补传本地 PDF；结果分「深度证据表」（结论 + `[p4#2]` / `[T1]` / `[仅摘要]` 坐标徽章 + 核验状态）与「原文溯源核对区」（逐条原文原句、页码、章节，以及 Markdown 三线表 + 一键下载 `.csv`）。侧边栏本地库新增「已解析全文 / 表格数」两项统计。
+
+## 对外接口（v1.5）
 
 ### FastAPI（默认 `127.0.0.1:8502`）
 
@@ -131,6 +160,7 @@ UI：Step 3（以文找文 / 主题大纲两种模式的导出区）都有「�
 | POST | `/search/outline` | 主题 → 大纲 + 分区配好的真实文献 + GB/T 7714 / APA 引文 |
 | GET | `/storage/stats` | 本地库只读统计（文献数 / 缓存条数 / 👍👎 / 库体积）；库不可用时返回 `available:false` |
 | POST | `/graph/snowball` | 零 LLM 引文滚雪球：`{"dois": [...]}` 或 `{"seeds": [...]}` → 后向共被引经典 + 前向最新施引（真实链接 + 诊断摘要） |
+| POST | `/fulltext/extract` | 全文深度抽表：`{"paper_keys": [...]}` 或 `{"dois": [...]}` + `columns` → 结论 + 坐标 + 核验状态 + Markdown/CSV 表格 |
 
 鉴权：`.env` 里 `LITFINDER_API_TOKEN` 留空时只允许本机（`127.0.0.1`）免密调用；配置后所有受保护端点必须带 `Authorization: Bearer <token>`，否则 `401`。
 
@@ -142,15 +172,19 @@ curl -X POST http://127.0.0.1:8502/search/seed ^
 curl -X POST http://127.0.0.1:8502/graph/snowball ^
   -H "Authorization: Bearer <token>" -H "Content-Type: application/json" ^
   -d "{\"dois\":[\"10.1038/nature12373\"],\"max_backward\":15,\"max_forward\":15,\"recent_years\":3}"
+
+curl -X POST http://127.0.0.1:8502/fulltext/extract ^
+  -H "Authorization: Bearer <token>" -H "Content-Type: application/json" ^
+  -d "{\"paper_keys\":[\"doi:10.1038/nature12373\"],\"columns\":[\"样本量\",\"核心方法\"]}"
 ```
 
-### MCP（stdio，5 个工具）
+### MCP（stdio，6 个工具）
 
 ```bash
 .venv\Scripts\python.exe mcp_server.py
 ```
 
-暴露 `get_config` / `update_config` / `search_by_seed` / `search_by_outline` / `snowball_citations`，内部直接复用 FastAPI 的同一套 runner。
+暴露 `get_config` / `update_config` / `search_by_seed` / `search_by_outline` / `snowball_citations` / `extract_fulltext_evidence`，内部直接复用 FastAPI 的同一套 runner。
 官方 `mcp` 包 1.x 为 `FastMCP`、2.x 更名为 `MCPServer`，`mcp_server.py` 做了自适应导入，两种版本都能跑（本机实测 2.3.0 / Python 3.10）。
 
 ## 自检
@@ -163,6 +197,7 @@ curl -X POST http://127.0.0.1:8502/graph/snowball ^
 .venv\Scripts\python.exe check_v13.py        # 配置中心 + 双通道接口
 .venv\Scripts\python.exe check_m1_storage.py # SQLite 持久化 + FTS5 + 0-Token 缓存
 .venv\Scripts\python.exe check_m2_graph.py   # 零 LLM 引文滚雪球 + 共被引挖掘
+.venv\Scripts\python.exe check_m3_fulltext.py # 全文解析 + 表格还原 + 句级坐标核验
 ```
 
 ## 已知环境限制

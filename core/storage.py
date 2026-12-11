@@ -3,8 +3,9 @@
 红线：① 零重型依赖，仅 sqlite3（WAL + FTS5）；② 单向分层，全项目只有这里出现 SQL；
 ③ URL 绝对隔离，落盘前擦 URL 与裸 DOI；④ 测试隔离，默认库在 data/，测试传临时路径或 :memory:。
 
-M2 增量：新增 `oa_graph_cache`（引文图谱边缓存），`schema_version` 平滑升到 "2"，
-其余 5 张表与 M1 全部接口保持不变。
+M2 增量：新增 `oa_graph_cache`（引文图谱边缓存），`schema_version` 平滑升到 "2"。
+M3 增量：新增 `paper_chunks` / `paper_chunks_fts` / `paper_tables`（全文切片与表格还原），
+`schema_version` 升到 "3"；M1/M2 全部表与接口保持不变。
 """
 
 from __future__ import annotations
@@ -18,8 +19,9 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 DEFAULT_DB_PATH = "data/litfinder.db"
+SECTIONS = ("abstract", "intro", "methods", "results", "discussion", "conclusion", "other")
 
 _DOI_PREFIX = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.I)
 _URL_RE = re.compile(r"https?://\S+")
@@ -43,6 +45,14 @@ CREATE TABLE IF NOT EXISTS user_feedback(paper_key TEXT NOT NULL, topic_tag TEXT
 CREATE VIRTUAL TABLE IF NOT EXISTS papers_fts USING fts5(paper_key UNINDEXED, title, abstract);
 CREATE TABLE IF NOT EXISTS oa_graph_cache(oa_id TEXT PRIMARY KEY, doi TEXT, refs_json TEXT, updated_at TEXT);
 CREATE INDEX IF NOT EXISTS idx_oa_graph_doi ON oa_graph_cache(doi);
+CREATE TABLE IF NOT EXISTS paper_chunks(chunk_id TEXT PRIMARY KEY, paper_key TEXT, section TEXT,
+  page_num INTEGER, para_idx INTEGER, coord_ref TEXT, text TEXT, updated_at TEXT);
+CREATE INDEX IF NOT EXISTS idx_chunks_paper ON paper_chunks(paper_key);
+CREATE VIRTUAL TABLE IF NOT EXISTS paper_chunks_fts USING fts5(
+  chunk_id UNINDEXED, paper_key UNINDEXED, section UNINDEXED, text);
+CREATE TABLE IF NOT EXISTS paper_tables(table_id TEXT PRIMARY KEY, paper_key TEXT, table_ref TEXT,
+  page_num INTEGER, caption TEXT, markdown TEXT, csv_text TEXT, updated_at TEXT);
+CREATE INDEX IF NOT EXISTS idx_tables_paper ON paper_tables(paper_key);
 """
 # 已有值优先：ON CONFLICT 右联的裸列名是「库里旧值」，excluded 是「本次新值」。
 _UPSERT = """
@@ -126,6 +136,12 @@ def _fts_terms(query: str, limit: int = 6) -> List[str]:
 
 def _like_escape(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _normalize_section(section: Any) -> str:
+    """章节收敛到固定枚举；脏值一律落 `other`，避免前端出现野生标签。"""
+    value = str(section or "").strip().lower()
+    return value if value in SECTIONS else "other"
 
 
 def _row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
@@ -362,6 +378,163 @@ class LitStorage:
                 raise StorageError(f"写入 oa_graph_cache 失败：{exc}") from exc
         return len(rows)
 
+    # ------------------------------------------------------------------ #
+    # 全文切片与表格（M3）：句级坐标 p4#2 / T1 是溯源唯一凭据
+    # ------------------------------------------------------------------ #
+    def upsert_paper_fulltext(self, paper_key: str, chunks: Sequence[Dict[str, Any]],
+                              tables: Sequence[Dict[str, Any]]) -> Dict[str, int]:
+        """原子替换该篇的旧切片与旧表格，并同步 `paper_chunks_fts`。
+
+        同一篇重解析（force=True）时旧坐标整批作废，避免同一 `p4#2` 指向两段不同原文。
+        """
+        key = str(paper_key or "").strip()
+        if not key:
+            return {"chunks": 0, "tables": 0}
+        now = time.strftime(_TS, time.gmtime())
+        chunk_rows, table_rows = [], []
+        for chunk in chunks or []:
+            coord = str(chunk.get("coord_ref") or "").strip()
+            text = str(chunk.get("text") or "").strip()
+            if not coord or not text:
+                continue
+            chunk_rows.append((str(chunk.get("chunk_id") or f"{key}::{coord}"), key,
+                               _normalize_section(chunk.get("section")),
+                               int(chunk.get("page_num") or 0), int(chunk.get("para_idx") or 0),
+                               coord, text, now))
+        for table in tables or []:
+            ref = str(table.get("table_ref") or "").strip()
+            if not ref:
+                continue
+            table_rows.append((str(table.get("table_id") or f"{key}::{ref}"), key, ref,
+                               int(table.get("page_num") or 0), str(table.get("caption") or ""),
+                               str(table.get("markdown") or ""), str(table.get("csv_text") or ""),
+                               now))
+        with self._lock:
+            try:
+                self._conn.execute("DELETE FROM paper_chunks WHERE paper_key = ?", (key,))
+                self._conn.execute("DELETE FROM paper_chunks_fts WHERE paper_key = ?", (key,))
+                self._conn.execute("DELETE FROM paper_tables WHERE paper_key = ?", (key,))
+                if chunk_rows:
+                    self._conn.executemany(
+                        "INSERT OR REPLACE INTO paper_chunks(chunk_id, paper_key, section, page_num,"
+                        " para_idx, coord_ref, text, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                        chunk_rows)
+                    self._conn.executemany(
+                        "INSERT INTO paper_chunks_fts(chunk_id, paper_key, section, text)"
+                        " VALUES(?, ?, ?, ?)",
+                        [(r[0], r[1], r[2], r[6]) for r in chunk_rows])
+                if table_rows:
+                    self._conn.executemany(
+                        "INSERT OR REPLACE INTO paper_tables(table_id, paper_key, table_ref, page_num,"
+                        " caption, markdown, csv_text, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                        table_rows)
+                self._conn.commit()
+            except sqlite3.Error as exc:
+                self._conn.rollback()
+                raise StorageError(f"写入全文切片失败：{exc}") from exc
+        return {"chunks": len(chunk_rows), "tables": len(table_rows)}
+
+    def has_fulltext(self, paper_key: str) -> bool:
+        key = str(paper_key or "").strip()
+        if not key:
+            return False
+        with self._lock:
+            return bool(self._scalar_params(
+                "SELECT COUNT(*) FROM paper_chunks WHERE paper_key = ?", (key,)))
+
+    def get_paper_chunks(self, paper_key: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM paper_chunks WHERE paper_key = ? ORDER BY page_num, para_idx",
+                (str(paper_key or ""),)).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_paper_tables(self, paper_key: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM paper_tables WHERE paper_key = ? ORDER BY page_num, table_ref",
+                (str(paper_key or ""),)).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_evidence_by_ref(self, paper_key: str, ref: str) -> Optional[Dict[str, Any]]:
+        """按坐标回查原文：`p4#2` 段落 / `T1` 表格 / `abstract#1` 摘要。
+
+        这是「防模型编造页码」的唯一裁决口：查不到就返回 None，调用方必须清空引用。
+        """
+        key, ref = str(paper_key or "").strip(), str(ref or "").strip()
+        if not key or not ref:
+            return None
+        with self._lock:
+            if ref.upper().startswith("T"):
+                row = self._conn.execute(
+                    "SELECT * FROM paper_tables WHERE paper_key = ? AND table_ref = ?",
+                    (key, ref)).fetchone()
+                if row:
+                    data = dict(row)
+                    return {"kind": "table", "ref": ref, "text": data.get("markdown") or "",
+                            "markdown": data.get("markdown") or "", "csv_text": data.get("csv_text") or "",
+                            "caption": data.get("caption") or "", "section": "table",
+                            "page_num": int(data.get("page_num") or 0)}
+                return None
+            if ref == "abstract#1":
+                row = self._conn.execute(
+                    "SELECT abstract FROM papers WHERE paper_key = ?", (key,)).fetchone()
+                text = str(row["abstract"] or "") if row else ""
+                return ({"kind": "abstract", "ref": ref, "text": text, "section": "abstract",
+                         "page_num": 1} if text else None)
+            row = self._conn.execute(
+                "SELECT * FROM paper_chunks WHERE paper_key = ? AND coord_ref = ?"
+                " ORDER BY page_num LIMIT 1", (key, ref)).fetchone()
+            if not row:
+                return None
+            data = dict(row)
+            return {"kind": "chunk", "ref": ref, "text": data.get("text") or "",
+                    "section": data.get("section") or "other",
+                    "page_num": int(data.get("page_num") or 0)}
+
+    def search_paper_chunks_fts(self, paper_key: str, query: str,
+                                limit: int = 8) -> List[Dict[str, Any]]:
+        """单篇切片检索：特殊符号不抛 FTS5 语法异常，空结果自动回落 LIKE。"""
+        key, terms = str(paper_key or "").strip(), _fts_terms(query)
+        if not key or not str(query or "").strip():
+            return []
+        limit = max(1, min(int(limit or 8), 50))
+        with self._lock:
+            for join in (" AND ", " OR "):
+                if not terms:
+                    break
+                try:
+                    rows = self._conn.execute(
+                        "SELECT c.chunk_id, c.section, c.coord_ref, c.page_num, c.text,"
+                        " bm25(paper_chunks_fts) AS score FROM paper_chunks_fts"
+                        " JOIN paper_chunks c ON c.chunk_id = paper_chunks_fts.chunk_id"
+                        " WHERE paper_chunks_fts MATCH ? AND paper_chunks_fts.paper_key = ?"
+                        " ORDER BY score LIMIT ?",
+                        (join.join(f'"{t}"' for t in terms), key, limit)).fetchall()
+                except sqlite3.Error:
+                    break  # 语法/分词异常 → LIKE 兜底
+                if rows:
+                    return [dict(row) for row in rows]
+            like = f"%{_like_escape(str(query or '').strip())}%"
+            rows = self._conn.execute(
+                "SELECT chunk_id, section, coord_ref, page_num, text, 0.0 AS score FROM paper_chunks"
+                " WHERE paper_key = ? AND text LIKE ? ESCAPE '\\' ORDER BY page_num, para_idx LIMIT ?",
+                (key, like, limit)).fetchall()
+            return [dict(row) for row in rows]
+
+    def get_papers(self, paper_keys: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+        """按 paper_key 批量取文献元数据（M3 深度抽表需要 oa_pdf_url / abstract）。"""
+        keys = [str(k) for k in paper_keys or [] if str(k).strip()]
+        found: Dict[str, Dict[str, Any]] = {}
+        with self._lock:
+            for start in range(0, len(keys), 400):
+                chunk = keys[start:start + 400]
+                marks = ",".join("?" * len(chunk))
+                for row in self._conn.execute(
+                        f"SELECT * FROM papers WHERE paper_key IN ({marks})", chunk).fetchall():
+                    found[row["paper_key"]] = _row_to_dict(row)
+        return found
+
     def set_feedback(self, paper_key: str, label: int, topic_tag: str = "global") -> None:
         key, tag = str(paper_key or ""), str(topic_tag or "global").strip() or "global"
         if not key:
@@ -403,11 +576,18 @@ class LitStorage:
             return {"papers_count": papers, "llm_cache_count": cached, "liked_count": accepted,
                     "disliked_count": rejected, "db_size_kb": size,
                     "oa_graph_count": self._scalar("SELECT COUNT(*) FROM oa_graph_cache"),
+                    "fulltext_papers_count": self._scalar(
+                        "SELECT COUNT(DISTINCT paper_key) FROM paper_chunks"),
+                    "tables_count": self._scalar("SELECT COUNT(*) FROM paper_tables"),
                     "schema_version": SCHEMA_VERSION, "db_path": self.db_path}
 
     def _scalar(self, sql: str) -> int:
         row = self._conn.execute(sql).fetchone()
         return int(row[0]) if row else 0  # 空表返回 0
+
+    def _scalar_params(self, sql: str, args: Sequence[Any]) -> int:
+        row = self._conn.execute(sql, args).fetchone()
+        return int(row[0]) if row else 0
 
 
 _SINGLETON: Optional[LitStorage] = None

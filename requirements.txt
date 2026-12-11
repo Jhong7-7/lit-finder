@@ -6,6 +6,7 @@ pandas>=2.2
 openai>=1.30
 python-dotenv>=1.0
 pymupdf>=1.24
+pdfplumber>=0.11
 
 # 对外接口（v1.3）：FastAPI 服务 + MCP 工具壳
 fastapi>=0.110

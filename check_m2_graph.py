@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -361,7 +362,7 @@ default_store.close()
 # --------------------------------------------------------------------------- #
 print("\n[G] 存储层 schema 升级与 M1 接口不退化")
 stats = store.get_stats()
-check("schema_version 升到 2", stats["schema_version"] == "2", str(stats["schema_version"]))
+check("schema_version 已升到 ≥2", int(stats["schema_version"]) >= 2, str(stats["schema_version"]))
 check("stats 新增 oa_graph_count", "oa_graph_count" in stats, str(list(stats)))
 reset_storage_singleton()
 fresh = LitStorage(str(TMP_DIR / "schema.db"))
@@ -400,9 +401,11 @@ from streamlit.testing.v1 import AppTest  # noqa: E402
 
 from schemas import OutlineSection, SectionPaperRow, TopicOutlinePlan  # noqa: E402
 
-APP_VERSION = "2026-12-11.9"
+APP_SRC_FOR_VER = Path("app.py").read_text(encoding="utf-8")
+APP_VERSION = re.search(r'APP_STATE_VERSION = "([^"]+)"', APP_SRC_FOR_VER).group(1)
 app_src = Path("app.py").read_text(encoding="utf-8")
-check("APP_STATE_VERSION 已升级", f'"{APP_VERSION}"' in app_src, APP_VERSION)
+check("APP_STATE_VERSION 已升级（不低于 M2 的 .9）",
+      APP_VERSION.startswith("2026-12-11.") and int(APP_VERSION.rsplit(".", 1)[-1]) >= 9, APP_VERSION)
 
 
 def sample_result() -> SnowballResult:
@@ -536,7 +539,8 @@ check("配置 token 后无凭据 401", r401.status_code == 401, str(r401.status_
 check("配置 token 后带凭据 200", r200.status_code == 200, str(r200.status_code))
 os.environ.pop("LITFINDER_API_TOKEN", None)
 check("OpenAPI 已收录新端点", "/graph/snowball" in client.get("/openapi.json").json()["paths"])
-check("API 版本已升级", api.API_VERSION == "1.4", api.API_VERSION)
+check("API 版本已升级（≥1.4）",
+      tuple(int(x) for x in api.API_VERSION.split(".")) >= (1, 4), api.API_VERSION)
 
 # --------------------------------------------------------------------------- #
 # J. 工程卫生与安全

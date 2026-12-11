@@ -612,7 +612,7 @@ src = Path("app.py").read_text(encoding="utf-8")
 _version_match = re.search(r'APP_STATE_VERSION = "([^"]+)"', src)
 _version = _version_match.group(1) if _version_match else "?"
 check("APP_STATE_VERSION 已升级（≥ v1.3 的 2026-12-11.7）",
-      _version in ("2026-12-11.7", "2026-12-11.8", "2026-12-11.9"), _version)
+      _version.startswith("2026-12-11.") and int(_version.rsplit(".", 1)[-1]) >= 7, _version)
 check("版本化键含 config_manager", '"config_manager"' in src)
 Requirement = Path("requirements.txt").read_text(encoding="utf-8")
 check("requirements 含 fastapi/uvicorn/mcp",

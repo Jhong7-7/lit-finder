@@ -590,3 +590,19 @@ class SnowballResult(BaseModel):
     backward_papers: List[GraphPaper] = Field(default_factory=list)
     forward_papers: List[GraphPaper] = Field(default_factory=list)
     diagnostics: Dict[str, Any] = Field(default_factory=dict)
+
+
+# --------------------------------------------------------------------------- #
+# 全文深度抽表（M3）：模型只输出「结论 + 坐标」，原文由代码按坐标回查
+# --------------------------------------------------------------------------- #
+class DeepEvidenceCell(BaseModel):
+    """模型对单个抽取列的输出：值 + 坐标标签（`p4#2` / `T1` / `abstract#1`）。"""
+
+    value: str = "原文未提及"
+    evidence_ref: str = ""
+
+
+class DeepExtractionPayload(BaseModel):
+    """一篇文献的全部列结果；键为列名，缺列由代码补 `原文未提及`。"""
+
+    cells: Dict[str, DeepEvidenceCell] = Field(default_factory=dict)

@@ -173,6 +173,29 @@ async def snowball_citations(
         return _dumps({"ok": False, "error": str(detail)})
 
 
+@server.tool()
+async def extract_fulltext_evidence(
+    paper_keys: Optional[List[str]] = None,
+    dois: Optional[List[str]] = None,
+    columns: Optional[List[str]] = None,
+    queries: Optional[List[str]] = None,
+) -> str:
+    """全文深度抽表：每条结论都带可回查 SQLite 原文的坐标（p4#2 / T1 / abstract#1）。
+
+    PDF 解析与证据路由在本地完成（0 次模型调用），只有最后一跳抽表按需调用 1 次。
+    `paper_keys` 形如 doi:10.1038/xxx；也可直接给 `dois`。单批最多 5 篇。
+    """
+    try:
+        payload = api.FulltextExtractRequest(
+            paper_keys=list(paper_keys or []), dois=list(dois or []),
+            columns=list(columns or []), queries=list(queries or []),
+        )
+        return _dumps(await api.fulltext_extract(payload))
+    except Exception as exc:  # noqa: BLE001 - MCP 侧返回结构化错误而不是抛栈
+        detail = getattr(exc, "detail", None) or f"{type(exc).__name__}: {exc}"
+        return _dumps({"ok": False, "error": str(detail)})
+
+
 def main() -> None:
     transport = os.getenv("LITFINDER_MCP_TRANSPORT", "stdio").strip() or "stdio"
     print(f"[lit-finder] MCP {MCP_FLAVOR}，transport={transport}", file=sys.stderr)

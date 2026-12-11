@@ -1842,3 +1842,199 @@ async def rank_and_assign_sections(
         len(sections), len(pool), len(evaluated), len(rows),
     )
     return rows
+
+
+# --------------------------------------------------------------------------- #
+# M3：全文深度抽表 + 句级坐标溯源
+# 全项目唯一「按需」LLM 调用点：仅对用户勾选的 ≤5 篇、且仅在精排之后二次深挖。
+# 模型只允许输出「结论 + 坐标」，原文由代码按坐标回查 SQLite 回填，编造坐标一律拦截。
+# --------------------------------------------------------------------------- #
+DEEP_NOT_MENTIONED = "原文未提及"  # 深度抽表专用：与精排的「摘要未提及」区分开
+
+DEEP_SYSTEM = """你是学术原文证据抽取器。只能依据给定的 evidence 片段与 tables 作答，禁止引入外部知识。
+硬性规则：
+1. 每个抽取列输出一个对象 {"value": "简明结论（中文，不超过 60 字）", "evidence_ref": "片段坐标"}。
+2. evidence_ref 只能从给定片段的 ref 标签原样复制（形如 p4#2 / T1）；找不到依据就填 ""，value 填 "原文未提及"。
+3. 不得编造页码、不得拼接坐标、不得输出任何链接或 DOI。
+4. 严格输出 JSON：{"cells": {"列名": {"value": "...", "evidence_ref": "..."}}}"""
+
+
+def _attr(obj: Any, name: str, default: Any = None) -> Any:
+    return obj.get(name, default) if isinstance(obj, dict) else getattr(obj, name, default)
+
+
+def _deterministic_cells(bundle: Dict[str, Any], columns: Sequence[str]) -> Dict[str, Dict[str, str]]:
+    """离线兜底：按列名词元在证据里找最相近的一段，坐标只取真实存在的 ref。"""
+    chunks = list(bundle.get("chunks") or [])
+    cells: Dict[str, Dict[str, str]] = {}
+    for column in columns:
+        terms, best, score = set(_tokens(str(column))), None, 0.0
+        for chunk in chunks:
+            overlap = len(terms & set(_tokens(str(chunk.get("text") or ""))))
+            if overlap > score:
+                best, score = chunk, overlap
+        if best is None:  # 列名与正文无词元交集时，退到得分最高的一段（仍用真实坐标）
+            best = chunks[0] if chunks else None
+        if best is None:
+            cells[str(column)] = {"value": DEEP_NOT_MENTIONED, "evidence_ref": ""}
+            continue
+        sentence = re.split(r"(?<=[。.!?])\s+", str(best.get("text") or ""))[0][:120]
+        cells[str(column)] = {"value": sentence or DEEP_NOT_MENTIONED,
+                              "evidence_ref": str(best.get("coord_ref") or "")}
+    return cells
+
+
+def _cells_with_provenance(paper_key: str, raw: Dict[str, Any], columns: Sequence[str],
+                           store: Any, diag: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """逐列核验坐标：查不到即视为编造，清空引用并标 verified=False。"""
+    rows: List[Dict[str, Any]] = []
+    for column in columns:
+        item = raw.get(str(column)) or {}
+        value = str(item.get("value") or "").strip() or DEEP_NOT_MENTIONED
+        ref = str(item.get("evidence_ref") or "").strip()
+        hit = None
+        if ref:
+            try:
+                hit = store.get_evidence_by_ref(paper_key, ref)
+            except Exception:  # noqa: BLE001 - 核验失败按「未核验」处理，绝不信任模型
+                hit = None
+        if ref and hit is None:
+            diag["hallucinated_refs"] = int(diag.get("hallucinated_refs", 0)) + 1
+            rows.append({"column": str(column), "value": value, "evidence_ref": "",
+                         "verified": False, "quote_text": "", "page_num": 0, "section": ""})
+            continue
+        data = hit or {}
+        rows.append({"column": str(column), "value": value,
+                     "evidence_ref": ref if hit else "",
+                     "verified": bool(hit), "quote_text": str(data.get("text") or ""),
+                     "page_num": int(data.get("page_num") or 0),
+                     "section": str(data.get("section") or "")})
+    return rows
+
+
+async def deep_extract_with_provenance(
+    papers: Sequence[Any],
+    columns: Sequence[str],
+    storage: Any,
+    pdf_bytes_map: Optional[Dict[str, bytes]] = None,
+    diagnostics: Optional[Dict[str, Any]] = None,
+    llm: Any = None,
+    queries: Sequence[str] = (),
+    max_words: int = 700,
+    max_papers: int = 5,
+) -> List[Dict[str, Any]]:
+    """对 ≤5 篇文献做全文深度抽表，每条结论都带可回查的原文坐标。"""
+    from core.fulltext import parse_pdf_to_fulltext
+    from core.local_rag import retrieve_evidence_bundle
+    from core.storage import make_cache_key, make_paper_key
+    from schemas import DeepExtractionPayload
+
+    diag = diagnostics if isinstance(diagnostics, dict) else {}
+    for name in ("llm_calls", "cache_hits", "parsed_fulltext", "abstract_fallbacks",
+                 "hallucinated_refs", "truncated"):
+        diag.setdefault(name, 0)
+    diag.setdefault("warnings", [])
+    cols = [str(c) for c in (columns or []) if str(c).strip()]
+    batch = list(papers or [])
+    if len(batch) > int(max_papers):
+        diag["truncated"] = len(batch) - int(max_papers)
+        diag["warnings"].append(f"深度抽表单批上限 {max_papers} 篇，已截断 {diag['truncated']} 篇")
+        batch = batch[:int(max_papers)]
+    store = _storage_handle(storage)
+    if store is None or not cols:
+        if store is None:
+            diag["warnings"].append("本地库不可用，深度抽表已跳过")
+        return []
+
+    model_name = str(getattr(llm, "model", "") or "")
+    use_llm = getattr(llm, "mode", "mock") == "llm"
+    query_list = cols + [str(q) for q in (queries or []) if str(q).strip()]
+    results: List[Dict[str, Any]] = []
+
+    for paper in batch:
+        key = str(_attr(paper, "paper_key") or "").strip() or make_paper_key(paper)
+        if not key:
+            continue
+        stored_meta: Dict[str, Any] = {}
+        if not _attr(paper, "oa_pdf_url") or not _attr(paper, "abstract"):
+            try:  # API/MCP 只给 paper_key 时，元数据从本地库补齐
+                stored_meta = store.get_papers([key]).get(key) or {}
+            except Exception:  # noqa: BLE001 - 读库失败按缺省处理
+                stored_meta = {}
+        title = str(_attr(paper, "title") or stored_meta.get("title") or "")
+        source_type = "fulltext"
+        if not store.has_fulltext(key):
+            source = ((pdf_bytes_map or {}).get(key) or str(_attr(paper, "oa_pdf_url") or "")
+                      or str(stored_meta.get("oa_pdf_url") or ""))
+            parsed: Dict[str, Any] = {"chunks": []}
+            if source:
+                parsed = parse_pdf_to_fulltext(source, key, store)
+                diag["warnings"].extend(parsed.get("warnings") or [])
+            if parsed.get("chunks"):
+                diag["parsed_fulltext"] = int(diag["parsed_fulltext"]) + 1
+        if store.has_fulltext(key):
+            bundle = retrieve_evidence_bundle(key, query_list, store, max_words=max_words)
+            if bundle.get("mode") in ("empty", "storage_error") or not bundle.get("chunks"):
+                bundle = {"chunks": [], "tables": [], "total_words": 0}
+        else:
+            abstract = str(_attr(paper, "abstract") or stored_meta.get("abstract") or "").strip()
+            source_type = "abstract_fallback"
+            diag["abstract_fallbacks"] = int(diag["abstract_fallbacks"]) + 1
+            bundle = {"chunks": ([{"chunk_id": f"{key}::abstract#1", "coord_ref": "abstract#1",
+                                   "section": "abstract", "page_num": 1, "text": abstract,
+                                   "score": 1.0}] if abstract else []),
+                      "tables": [], "total_words": 0, "mode": "abstract"}
+
+        evidence = [{"ref": str(c.get("coord_ref") or ""), "section": str(c.get("section") or ""),
+                     "text": _scrub_urls(c.get("text"))} for c in bundle.get("chunks") or []]
+        tables = [{"ref": str(t.get("table_ref") or ""), "caption": _scrub_urls(t.get("caption")),
+                   "markdown": _scrub_urls(t.get("markdown"))} for t in bundle.get("tables") or []]
+        ctx = {"columns": cols, "queries": query_list, "source_type": source_type,
+               "evidence": [[e["ref"], hashlib.sha256(e["text"].encode("utf-8")).hexdigest()[:12]]
+                            for e in evidence],
+               "tables": [[t["ref"], hashlib.sha256(t["markdown"].encode("utf-8")).hexdigest()[:12]]
+                          for t in tables]}
+        cache_key = make_cache_key("deep_fulltext_eval", key, ctx, model_name)
+
+        cached_payload: Optional[Dict[str, Any]] = None
+        if use_llm and evidence:
+            try:
+                cached_payload = (store.get_llm_cache_batch([cache_key]).get(cache_key) or {}).get("payload")
+            except Exception as exc:  # noqa: BLE001 - 缓存不可用直接走实时链路
+                diag["warnings"].append(f"深度抽表缓存读取降级：{type(exc).__name__}")
+
+        if isinstance(cached_payload, dict) and cached_payload.get("cells"):
+            raw = cached_payload["cells"]
+            source_type = str(cached_payload.get("source_type") or source_type)
+            diag["cache_hits"] = int(diag["cache_hits"]) + 1
+        elif not evidence:
+            raw = {col: {"value": DEEP_NOT_MENTIONED, "evidence_ref": ""} for col in cols}
+            diag["warnings"].append(f"{title[:40] or key} 无全文也无摘要，已标原文未提及")
+        elif use_llm:
+            payload = {"columns": cols, "evidence": evidence, "tables": tables}
+            parsed_llm = await llm._structured(DEEP_SYSTEM, json.dumps(payload, ensure_ascii=False),
+                                               DeepExtractionPayload)
+            diag["llm_calls"] = int(diag["llm_calls"]) + 1
+            raw = {str(k): {"value": v.value, "evidence_ref": v.evidence_ref}
+                   for k, v in (parsed_llm.cells or {}).items()}
+        else:
+            raw = _deterministic_cells(bundle, cols)
+
+        cells = _cells_with_provenance(key, raw, cols, store, diag)
+        if use_llm and isinstance(cached_payload, dict) is False and evidence:
+            records = [{"cache_key": cache_key, "paper_key": key, "task_type": "deep_fulltext_eval",
+                        "model_name": model_name,
+                        "payload": {"source_type": source_type,
+                                    "cells": {c["column"]: {k: c[k] for k in
+                                              ("value", "evidence_ref", "verified", "quote_text",
+                                               "page_num", "section")} for c in cells}}}]
+            try:
+                store.set_llm_cache_batch(records)
+            except Exception as exc:  # noqa: BLE001
+                diag["warnings"].append(f"深度抽表缓存写入降级：{type(exc).__name__}")
+        verified = sum(1 for c in cells if c["verified"])
+        results.append({"paper_key": key, "title": title or key, "source_type": source_type,
+                        "cells": cells, "tables": list(bundle.get("tables") or []),
+                        "total_words": int(bundle.get("total_words") or 0),
+                        "verified_count": verified, "cell_count": len(cells)})
+    return results

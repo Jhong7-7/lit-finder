@@ -43,7 +43,7 @@ from config_manager import (  # noqa: E402
 )
 from diagnostics import build_diagnosis  # noqa: E402
 from core import graph as citation_graph  # noqa: E402  模块级引用：便于单测注入替身
-from core.storage import StorageError, get_storage  # noqa: E402
+from core.storage import StorageError, get_storage, make_paper_key, normalize_doi  # noqa: E402
 from exporters import reference_list, snowball_caption  # noqa: E402
 from ranker import (  # noqa: E402
     Embedder,
@@ -51,6 +51,7 @@ from ranker import (  # noqa: E402
     MockLLMClient,
     backfill_urls,
     coarse_rank,
+    deep_extract_with_provenance,
     fine_rank_incremental,
     generate_topic_outline,
     rank_and_assign_sections,
@@ -60,7 +61,7 @@ from schemas import OutlineSection, TopicOutlinePlan  # noqa: E402
 
 logger = logging.getLogger("lit-finder.api")
 
-API_VERSION = "1.4"
+API_VERSION = "1.5"
 
 # 配置落盘文件与 Streamlit 共用：改动一次，两边下次启动都拿到同一份非敏感配置
 CONFIG_FILE = BASE / "engine_config.json"
@@ -185,6 +186,17 @@ class SnowballRequest(BaseModel):
     max_backward: int = Field(default=15, description="后向共被引返回上限")
     max_forward: int = Field(default=15, description="前向施引返回上限")
     recent_years: int = Field(default=3, description="前向追踪的最近年份窗口")
+
+
+class FulltextExtractRequest(BaseModel):
+    """深挖已入库文献：`paper_keys` 或 `dois` 至少给一个；单批最多 5 篇。"""
+
+    paper_keys: List[str] = Field(default_factory=list, description="形如 doi:10.1038/xxx 或 title:...")
+    dois: List[str] = Field(default_factory=list, description="也可以用 DOI 列表")
+    columns: List[str] = Field(default_factory=list, description="抽取列；为空则用当前配置")
+    queries: List[str] = Field(default_factory=list, description="额外检索语义（可选）")
+    max_words: int = Field(default=700, description="单篇证据预算（词），硬截断")
+    max_papers: int = Field(default=5, description="单批上限，硬保护 ≤5")
 
 
 # --------------------------------------------------------------------------- #
@@ -579,6 +591,50 @@ async def graph_snowball(body: SnowballRequest) -> Dict[str, Any]:
             detail=mask_secrets(f"滚雪球失败：{type(exc).__name__}: {exc}", secret_list(cfg)),
         ) from exc
     return {"ok": True, **result.model_dump(), "summary": snowball_caption(result)}
+
+
+@app.post("/fulltext/extract", dependencies=[Depends(require_auth)])
+async def fulltext_extract(body: FulltextExtractRequest) -> Dict[str, Any]:
+    """Tier-2 深度抽表：本地解析 + 证据路由（0 LLM）+ 一次模型抽表 + 坐标回查。"""
+    keys: List[str] = [str(k).strip() for k in body.paper_keys if str(k).strip()]
+    keys += [f"doi:{normalize_doi(d)}" for d in body.dois if normalize_doi(d)]
+    keys = list(dict.fromkeys(keys))
+    if not keys:
+        raise HTTPException(status_code=400, detail="请提供 paper_keys 或 dois 之一")
+    _ensure_storage()
+    cfg = read_env()
+    try:
+        store = get_storage()
+    except StorageError as exc:
+        raise HTTPException(status_code=503, detail=f"本地库不可用：{exc}") from exc
+    cols = [str(c) for c in body.columns if str(c).strip()] or list(manager.config.extract_columns)
+    diag: Dict[str, Any] = {"warnings": []}
+    papers = [{"paper_key": key} for key in keys[:5]]  # 元数据由 storage.get_papers 补齐
+    try:
+        results = await deep_extract_with_provenance(
+            papers, cols, store, diagnostics=diag, llm=make_llm(cfg),
+            queries=body.queries, max_words=max(120, min(int(body.max_words), 4000)),
+            max_papers=max(1, min(int(body.max_papers), 5)),
+        )
+    except Exception as exc:  # noqa: BLE001 - 出口统一脱敏
+        logger.exception("全文深度抽表失败")
+        raise HTTPException(
+            status_code=502,
+            detail=mask_secrets(f"深度抽表失败：{type(exc).__name__}: {exc}", secret_list(cfg)),
+        ) from exc
+    payload = [{"paper_key": item["paper_key"], "title": item["title"],
+                "source_type": item["source_type"], "cells": item["cells"],
+                "verified_count": item["verified_count"], "cell_count": item["cell_count"],
+                "total_words": item["total_words"],
+                "tables": [{"table_ref": t.get("table_ref"), "page_num": t.get("page_num"),
+                            "caption": t.get("caption"), "markdown": t.get("markdown"),
+                            "csv_text": t.get("csv_text")} for t in item.get("tables") or []]}
+               for item in results]
+    return {"ok": True, "columns": cols, "results": payload,
+            "warnings": [mask_secrets(str(w), secret_list(cfg)) for w in diag.get("warnings") or []][:8],
+            "diagnostics": {k: diag.get(k, 0) for k in
+                            ("llm_calls", "cache_hits", "parsed_fulltext", "abstract_fallbacks",
+                             "hallucinated_refs", "truncated")}}
 
 
 def main() -> None:

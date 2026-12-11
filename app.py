@@ -86,7 +86,7 @@ CONFIG_FILE = BASE / "engine_config.json"
 
 # 会话状态版本：改动 SearchPlan / ResultRow 结构时必须 +1，
 # 否则旧会话里的旧类实例会让新代码直接抛 AttributeError。
-APP_STATE_VERSION = "2026-12-11.9"
+APP_STATE_VERSION = "2026-12-11.10"
 # 版本不一致时需要丢弃的状态键（含控件键，避免旧输入串到新流程）
 _VERSIONED_KEYS = (
     "plan", "bundle", "ranking", "rows", "eval_cache", "feedback", "last_counts",
@@ -103,6 +103,8 @@ _VERSIONED_KEYS = (
     "cfg_top_n", "cfg_s2", "cfg_pubmed", "cfg_per_page",
     # M2：滚雪球结果与提示语
     "snowball_result", "snowball_note",
+    # M3：全文深度抽表结果与用户补传的 PDF
+    "deep_extract_result", "deep_extract_note", "pdf_uploads", "pdf_pick",
 )
 
 
@@ -440,6 +442,137 @@ def render_snowball_block(rows: List[Any], selected_ids: Optional[set], key_pref
         st.caption("引文由代码按 OpenAlex 真实元数据拼装，模型未参与；链接均来自接口原始字段。")
 
 
+def _row_paper_payload(row: Any) -> Dict[str, Any]:
+    """结果行 -> 深度抽表白名单（只给 DOI/标题/OA 链接，摘要由本地库补齐）。"""
+    return {"doi": str(getattr(row, "doi", "") or ""),
+            "title": str(getattr(row, "title", "") or ""),
+            "oa_pdf_url": str(getattr(row, "oa_pdf_url", "") or "")}
+
+
+def render_deep_extract_block(rows: List[Any], selected_ids: Optional[set], key_prefix: str) -> None:
+    """M3：全文深度抽表 + 句级溯源。本地解析/路由 0 LLM，仅最后一跳按需抽表。"""
+    st.markdown("---")
+    st.subheader("🔬 全文深度抽表与句级溯源")
+    st.caption(
+        "PDF 解析、表格还原与证据路由全部在本地完成（0 次模型调用）；只有最后一步抽表按需调用 1 次，"
+        "且每条结论都附带可回查 SQLite 原文的坐标（如 p4#2 / T1）。"
+    )
+    picked = [r for r in rows if getattr(r, "internal_id", "") in (selected_ids or set())]
+    auto_pick = not picked
+    target_rows = (list(rows)[:5] if auto_pick else picked)[:5]
+    if not target_rows:
+        st.caption("当前没有可用文献：请先跑出结果，或在表格里勾选几篇。")
+        return
+    if len(picked) > 5:
+        st.caption(f"已勾选 {len(picked)} 篇，本功能单批上限 5 篇，只处理前 5 篇。")
+
+    with st.expander("📎 为没有 OA 全文的文献补传本地 PDF（可选）"):
+        labels = {str(getattr(r, "internal_id", "")): (str(getattr(r, "title", ""))[:60] or "未命名")
+                  for r in target_rows}
+        target_id = st.selectbox("挂载到哪篇文献", list(labels),
+                                 format_func=lambda i: labels.get(i, i),
+                                 key=f"pdf_pick_{key_prefix}")
+        upload = st.file_uploader("上传 PDF（仅本次会话使用，解析入库后临时文件即删）",
+                                  type=["pdf"], key=f"pdf_up_{key_prefix}")
+        if upload is not None and target_id:
+            row = next((r for r in target_rows if str(getattr(r, "internal_id", "")) == target_id), None)
+            if row is not None:
+                paper_key = make_paper_key(_row_paper_payload(row))
+                st.session_state["pdf_uploads"][paper_key] = upload.getvalue()
+                st.caption(f"已挂载 → `{paper_key}`，下次点击抽表时解析。")
+        uploaded = st.session_state.get("pdf_uploads") or {}
+        if uploaded:
+            st.caption(f"当前会话已补传 {len(uploaded)} 份 PDF。")
+
+    clicked = st.button(
+        "🔬 全文深度抽表与句级溯源（限勾选 ≤5 篇）",
+        key=f"btn_deep_{key_prefix}", width="stretch",
+        help="本地解析 PDF → 混合证据路由 → 一次模型抽表 → 坐标回查原文；未勾选时自动取 Top 5。",
+    )
+    if clicked:
+        cols = [str(c) for c in (st.session_state.get("eval_columns") or columns) if str(c).strip()]
+        if not cols:
+            st.warning("抽取列为空：请先在 Step 1 配置抽取列。")
+        else:
+            diag: Dict[str, Any] = {"warnings": []}
+            papers = [_row_paper_payload(r) for r in target_rows]
+            try:
+                with st.spinner("本地解析 PDF → 证据路由 → 模型抽表 → 坐标核验…"):
+                    result = asyncio.run(
+                        rk.deep_extract_with_provenance(
+                            papers, cols, storage,
+                            pdf_bytes_map=dict(st.session_state.get("pdf_uploads") or {}),
+                            diagnostics=diag, llm=make_llm(cfg),
+                        )
+                    )
+            except Exception as exc:  # noqa: BLE001 - UI 兜底，失败不污染旧结果
+                st.session_state["deep_extract_result"] = None
+                st.session_state["deep_extract_note"] = ""
+                st.error(f"深度抽表失败：{type(exc).__name__}: {exc}")
+            else:
+                st.session_state["deep_extract_result"] = {"papers": result, "diag": diag,
+                                                           "auto": auto_pick}
+                st.session_state["deep_extract_note"] = (
+                    f"未勾选文献，已自动取当前结果 Top {len(target_rows)}。" if auto_pick
+                    else f"以勾选的 {len(target_rows)} 篇为目标。")
+                st.rerun()
+
+    payload = st.session_state.get("deep_extract_result")
+    if not payload:
+        return
+    note = str(st.session_state.get("deep_extract_note") or "")
+    if note:
+        st.caption(note)
+    diag_out = payload.get("diag") or {}
+    st.caption(
+        f"模型调用 {int(diag_out.get('llm_calls', 0))} 次 ｜ 缓存命中 {int(diag_out.get('cache_hits', 0))} ｜ "
+        f"新解析全文 {int(diag_out.get('parsed_fulltext', 0))} 篇 ｜ "
+        f"摘要兜底 {int(diag_out.get('abstract_fallbacks', 0))} 篇 ｜ "
+        f"拦截伪造坐标 {int(diag_out.get('hallucinated_refs', 0))} 条"
+    )
+    for warning in (diag_out.get("warnings") or [])[:4]:
+        st.warning(str(warning))
+    if not payload.get("papers"):
+        st.caption("没有可展示的抽表结果。")
+        return
+    for entry in payload["papers"]:
+        tag = "仅摘要兜底" if entry.get("source_type") == "abstract_fallback" else "全文"
+        st.markdown(f"**{entry.get('title')}**　·　{tag}　·　"
+                    f"核验 {entry.get('verified_count', 0)}/{entry.get('cell_count', 0)} 条")
+        frame = pd.DataFrame([
+            {"抽取列": cell["column"],
+             "结论": cell["value"],
+             "坐标": (f"[{cell['evidence_ref']}]" if cell["evidence_ref"]
+                      else ("[仅摘要]" if entry.get("source_type") == "abstract_fallback" else "—")),
+             "页码": cell["page_num"] or "—",
+             "章节": cell["section"] or "—",
+             "核验": "✅ 已回查原文" if cell["verified"] else "⚠️ 未核验"}
+            for cell in entry.get("cells") or []
+        ])
+        st.dataframe(frame, hide_index=True, width="stretch")
+        with st.expander(f"原文溯源核对：{str(entry.get('title'))[:48]}"):
+            shown = 0
+            for cell in entry.get("cells") or []:
+                if cell["verified"]:
+                    shown += 1
+                    st.markdown(f"- `{cell['evidence_ref']}`（第 {cell['page_num']} 页 · "
+                                f"{cell['section']}）{cell['quote_text'][:220]}")
+                else:
+                    st.caption(f"- {cell['column']}：未核验（无可用原文坐标，结论不引用）")
+            if not shown:
+                st.caption("本篇没有通过核验的原文原句。")
+            for table in entry.get("tables") or []:
+                st.markdown(f"**{table.get('table_ref')}**　{table.get('caption') or ''}")
+                st.markdown(str(table.get("markdown") or ""))
+                st.download_button(
+                    f"⬇️ 下载 {table.get('table_ref')} (.csv)",
+                    data=str(table.get("csv_text") or "").encode("utf-8-sig"),
+                    file_name=f"{str(table.get('table_ref'))}.csv", mime="text/csv",
+                    key=f"dl_tbl_{key_prefix}_{table.get('table_id')}",
+                )
+        st.markdown("")
+
+
 def init_state() -> None:
     # 会话版本戳：schema 一改，旧会话里的 SearchPlan / ResultRow 就是「旧类实例」，
     # 新代码按新字段访问会直接 AttributeError。这里先整体丢弃旧状态再重建。
@@ -482,6 +615,9 @@ def init_state() -> None:
         "target_in": 5,
         "snowball_result": None,
         "snowball_note": "",
+        "deep_extract_result": None,
+        "deep_extract_note": "",
+        "pdf_uploads": {},
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -752,6 +888,8 @@ with st.sidebar:
             lc2.metric("缓存条目", int(stats_local["llm_cache_count"]))
             lc1.metric("👍 收藏", int(stats_local["liked_count"]))
             lc2.metric("👎 屏蔽", int(stats_local["disliked_count"]))
+            lc1.metric("已解析全文", int(stats_local.get("fulltext_papers_count", 0)))
+            lc2.metric("表格数", int(stats_local.get("tables_count", 0)))
             st.caption(f"库体积 {stats_local['db_size_kb']} KB ｜ {storage.db_path}")
 
             local_q = st.text_input(
@@ -1468,6 +1606,9 @@ if (
             # ---- M2：零成本引文滚雪球（后向共被引 + 前向施引，0 次 LLM）------ #
             render_snowball_block(rows, selected_ids, "seed")
 
+            # ---- M3：全文深度抽表 + 句级溯源（限勾选 ≤5 篇）----------------- #
+            render_deep_extract_block(rows, selected_ids, "seed")
+
 
 # --------------------------------------------------------------------------- #
 # 主题模式 · Step 2：大纲人工把关（可编辑章节 / 增删 / 改检索词）
@@ -1765,6 +1906,9 @@ if (
 
         # ---- M2：零成本引文滚雪球（主题模式无勾选，自动取 Top 5 作种子）---- #
         render_snowball_block(outline_rows, None, "outline")
+
+        # ---- M3：全文深度抽表 + 句级溯源（主题模式自动取 Top 5）----------- #
+        render_deep_extract_block(outline_rows, None, "outline")
 
     if outline_diag:
         with st.expander("分区召回与精排诊断"):
