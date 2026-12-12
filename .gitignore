@@ -56,3 +56,10 @@ assets/raw/
 # 一次性迁移/调试脚本
 _migrate_*.py
 _probe*.py
+
+# 评测用真实 PDF（体积大、可复现下载，不进仓库）
+eval_data/pdfs/*
+!eval_data/pdfs/manifest.json
+
+# 评测过程缓存（临时 SQLite / 解析中间件）
+eval_data/cache/

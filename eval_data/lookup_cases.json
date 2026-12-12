@@ -1,0 +1,107 @@
+[
+  {
+    "id": "doi_bare",
+    "query": "10.1371/journal.pone.0261332",
+    "expect_exact": true,
+    "expected_doi": "10.1371/journal.pone.0261332",
+    "note": "裸 DOI"
+  },
+  {
+    "id": "doi_url",
+    "query": "https://doi.org/10.1136/bmjopen-2021-054541",
+    "expect_exact": true,
+    "expected_doi": "10.1136/bmjopen-2021-054541",
+    "note": "doi.org 链接"
+  },
+  {
+    "id": "doi_dx_upper",
+    "query": "https://dx.doi.org/10.1371/JOURNAL.PONE.0273263",
+    "expect_exact": true,
+    "expected_doi": "10.1371/journal.pone.0273263",
+    "note": "大写 DOI + dx 前缀"
+  },
+  {
+    "id": "pmid_bare",
+    "query": "34150672",
+    "expect_exact": true,
+    "expected_doi": "10.3389/fcimb.2021.656070",
+    "note": "裸 PMID"
+  },
+  {
+    "id": "pmid_prefixed",
+    "query": "PMID: 39533012",
+    "expect_exact": true,
+    "expected_doi": "10.1038/s41598-024-79030-w",
+    "note": "PMID: 前缀"
+  },
+  {
+    "id": "title_clean",
+    "query": "Carbapenem-Resistant Citrobacter spp. as an Emerging Concern in the Hospital-Setting: Results From a Genome-Based Regional Surveillance Study",
+    "expect_exact": true,
+    "expected_doi": "10.3389/fcimb.2021.744431",
+    "note": "裸标题（分离「检索召回」与「前缀干扰」）"
+  },
+  {
+    "id": "title_cn_prefix",
+    "query": "论文标题：Prevalence of carbapenem-resistant and extended-spectrum beta-lactamase-producing Enterobacteriaceae in a teaching hospital in Ghana",
+    "expect_exact": true,
+    "expected_doi": "10.1371/journal.pone.0274156",
+    "note": "中文前缀干扰"
+  },
+  {
+    "id": "title_quoted",
+    "query": "“Decrease in the prevalence of antimicrobial resistance in Escherichia coli isolates of Canadian turkey flocks driven by the implementation of an antimicrobial stewardship program”",
+    "expect_exact": true,
+    "expected_doi": "10.1371/journal.pone.0282897",
+    "note": "中文引号包裹"
+  },
+  {
+    "id": "title_en_prefix",
+    "query": "Title: Carbapenem-Resistant Citrobacter spp. as an Emerging Concern in the Hospital-Setting: Results From a Genome-Based Regional Surveillance Study",
+    "expect_exact": true,
+    "expected_doi": "10.3389/fcimb.2021.744431",
+    "note": "英文前缀干扰"
+  },
+  {
+    "id": "title_trailing",
+    "query": "Incidence of common infectious diseases in Japan during the COVID-19 pandemic - 原文",
+    "expect_exact": true,
+    "expected_doi": "10.1371/journal.pone.0261332",
+    "note": "尾部后缀干扰"
+  },
+  {
+    "id": "neg_species_swap",
+    "query": "Carbapenem-Resistant Citrobacter freundii in Retail Vegetables: A Metagenomic Survey of Supermarket Produce",
+    "expect_exact": false,
+    "expected_doi": "",
+    "note": "同主题换物种+换场景"
+  },
+  {
+    "id": "neg_host_swap",
+    "query": "Colistin and Carbapenem-Resistant Hypervirulent Klebsiella pneumoniae in Companion Animals: A Nationwide Outbreak Report",
+    "expect_exact": false,
+    "expected_doi": "",
+    "note": "同主题换宿主"
+  },
+  {
+    "id": "neg_resistance_type",
+    "query": "Six-Month Four-Drug Regimen for Rifampicin-Resistant Tuberculosis: A Randomized Controlled Trial in South Africa",
+    "expect_exact": false,
+    "expected_doi": "",
+    "note": "把 isoniazid 换成 rifampicin"
+  },
+  {
+    "id": "neg_country_swap",
+    "query": "Antimicrobial Use and Healthcare-Associated Infections in Tertiary Hospitals in Kenya: A Point Prevalence Survey",
+    "expect_exact": false,
+    "expected_doi": "",
+    "note": "同主题换国家"
+  },
+  {
+    "id": "neg_country_swap2",
+    "query": "Impact of COVID-19 Pandemic on the Incidence of Common Infectious Diseases in Brazil: An Interrupted Time Series Analysis",
+    "expect_exact": false,
+    "expected_doi": "",
+    "note": "同主题换国家+换方法"
+  }
+]

@@ -263,6 +263,20 @@ def normalize_title(title: Optional[str]) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+_PMID_TAIL = re.compile(r"(\d{4,9})\D*$")
+
+
+def normalize_pmid(value: Optional[str]) -> str:
+    """把 `https://pubmed.ncbi.nlm.nih.gov/34150672/`、`PMID:34150672`、裸数字统一成纯数字 PMID。"""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if text.isdigit():
+        return text
+    matched = _PMID_TAIL.search(text)
+    return matched.group(1) if matched else ""
+
+
 def _doi_url(doi: Optional[str]) -> str:
     d = normalize_doi(doi)
     return f"https://doi.org/{d}" if d else ""
@@ -309,6 +323,7 @@ def parse_openalex_work(w: Dict[str, Any]) -> PaperCandidate:
         for a in (w.get("authorships") or [])[:10]
         if (a.get("author") or {}).get("display_name")
     ]
+    ids = w.get("ids") or {}
     return PaperCandidate(
         title=w.get("title") or w.get("display_name") or "",
         abstract=restore_abstract(w.get("abstract_inverted_index")),
@@ -319,6 +334,7 @@ def parse_openalex_work(w: Dict[str, Any]) -> PaperCandidate:
         work_type=w.get("type"),
         cited_by_count=int(w.get("cited_by_count") or 0),
         doi=doi or None,
+        pmid=normalize_pmid(ids.get("pmid")) or normalize_pmid(w.get("pmid")) or None,
         source="openalex",
         landing_url=_doi_url(doi) or (w.get("id") or ""),
         oa_pdf_url=pdf_url,
@@ -810,6 +826,7 @@ def parse_pubmed_xml(xml: str) -> List[PaperCandidate]:
                 journal=_text(article.find(".//Journal/Title")) or None,
                 language=langs[0] if langs else None,
                 doi=doi or None,
+                pmid=pmid or None,
                 source="pubmed",
                 landing_url=f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
                 oa_pdf_url=None,
@@ -826,6 +843,8 @@ def _merge(rep: PaperCandidate, inc: PaperCandidate) -> None:
     rep.source = "+".join(sorted(sources))
     if not rep.doi and inc.doi:
         rep.doi = inc.doi
+    if not rep.pmid and inc.pmid:
+        rep.pmid = inc.pmid
     if not rep.title and inc.title:
         rep.title = inc.title
     if len(inc.abstract) > len(rep.abstract):
@@ -1730,8 +1749,23 @@ LOOKUP_MAX_LIMIT = 10
 _LOOKUP_DOI_URL = re.compile(r"^https?://(?:dx\.)?doi\.org/\s*", re.I)
 _LOOKUP_DOI = re.compile(r"^(?:doi\s*[:：]\s*)?(10\.\d{4,9}/\S+)$", re.I)
 _LOOKUP_PMID = re.compile(r"^(?:pmid\s*[:：]?\s*)?(\d{6,9})$", re.I)
-_LOOKUP_TITLE_PREFIX = re.compile(r"^(?:title|标题|题目)\s*[:：]\s*", re.I)
+_LOOKUP_TITLE_PREFIX = re.compile(
+    r"^(?:论文标题|文章标题|文献标题|论文题目|标题|题目|题名|篇名|paper\s*title|article\s*title|title)"
+    r"\s*[:：]\s*", re.I)
+_LOOKUP_TITLE_SUFFIX = re.compile(
+    r"(?:\s*[-—–|｜]\s*|\s*[（(\[【]\s*)(?:原文链接|原文|全文|English)\s*[)）\]】]?\s*$", re.I)
 _LOOKUP_NOISE = re.compile(r"[^0-9a-z\u4e00-\u9fff]+")
+
+
+def clean_lookup_title(text: Any) -> str:
+    """标题归一化：剥掉 `论文标题：` 之类前缀与 ` - 原文` / `（原文）` 之类尾巴。"""
+    value = _LOOKUP_TITLE_PREFIX.sub("", str(text or "").strip()).strip()
+    for _ in range(2):  # 允许「论文标题：xxx（原文）」这类前后缀叠加
+        stripped = _LOOKUP_TITLE_SUFFIX.sub("", value).strip()
+        if stripped == value:
+            break
+        value = stripped
+    return re.sub(r"\s+", " ", value).strip().rstrip("。.；;，,")
 
 
 def parse_lookup_query(text: Any) -> Dict[str, str]:
@@ -1746,7 +1780,7 @@ def parse_lookup_query(text: Any) -> Dict[str, str]:
     matched = _LOOKUP_PMID.match(raw)
     if matched:
         return {"kind": "pmid", "value": matched.group(1), "raw": raw}
-    title = _LOOKUP_TITLE_PREFIX.sub("", raw).strip().rstrip("。.")
+    title = clean_lookup_title(raw)
     return {"kind": "title", "value": re.sub(r"\s+", " ", title), "raw": raw}
 
 
@@ -1766,8 +1800,11 @@ def title_similarity(query: Any, candidate: Any) -> float:
     return round(0.6 * ratio + 0.4 * jaccard, 4)
 
 
-def match_label(kind: str, score: float) -> str:
-    if kind in ("doi", "pmid"):
+def match_label(kind: str, score: float, verified: bool = True) -> str:
+    """分档标签。PMID 必须「返回文献自证 PMID」才算精确匹配，否则只算候选。"""
+    if kind == "pmid":
+        return "精确匹配" if verified else "无 PMID 佐证·不作精确匹配"
+    if kind == "doi":
         return "精确匹配"
     if score >= 0.85:
         return "精确匹配"
@@ -1822,9 +1859,16 @@ def _local_lookup_rows(kind: str, value: str, store: Any, limit: int) -> List[Di
 async def _lookup_openalex(client: httpx.AsyncClient, kind: str, value: str, email: str,
                            diag: Diagnostics, limit: int) -> List[PaperCandidate]:
     oa = OpenAlexRetriever(email)
-    params = ({"filter": f"doi:{value}", "per-page": 1} if kind == "doi"
-              else {"search": value, "per-page": max(1, limit)})
-    label = "OpenAlex 精准直查（DOI）" if kind == "doi" else "OpenAlex 精准直查（标题）"
+    if kind == "doi":
+        params = {"filter": f"doi:{value}", "per-page": 1}
+        label = "OpenAlex 精准直查（DOI）"
+    elif kind == "pmid":
+        # 按 PMID 过滤而不是全文 search：否则 OpenAlex 会回一堆「同数字/同主题」无关文献
+        params = {"filter": f"pmids:{normalize_pmid(value) or value}", "per-page": max(1, limit)}
+        label = "OpenAlex 精准直查（PMID）"
+    else:
+        params = {"search": value, "per-page": max(1, limit)}
+        label = "OpenAlex 精准直查（标题）"
     data, rec = await oa._get(client, "/works", params, diag=diag,
                               route="lookup_openalex", label=label)
     works = data.get("results") or []
@@ -1915,16 +1959,33 @@ async def lookup_paper_exact(query: str, storage: Any = None, limit: int = 5,
     merged: Dict[str, Dict[str, Any]] = {}
     for candidate in candidates:
         key = make_paper_key(candidate) or f"title:{candidate.title}"
-        score = 1.0 if kind in ("doi", "pmid") else title_similarity(value, candidate.title)
+        if kind == "doi":
+            score, verified = 1.0, True
+        elif kind == "pmid":
+            # 严禁无条件 1.0：只有「返回文献自证 PMID == 目标 PMID」才算精确命中。
+            # 未返回 PMID / PMID 不一致的候选一律 0 分，排到有佐证的后面。
+            verified = bool(value) and normalize_pmid(candidate.pmid) == value
+            score = 1.0 if verified else 0.0
+        else:
+            score, verified = title_similarity(value, candidate.title), True
         item = dict(candidate.model_dump(), paper_key=key, match_score=score,
-                    match_label=match_label(kind, score))
+                    match_label=match_label(kind, score, verified), pmid_verified=verified)
         if key not in merged or score > merged[key]["match_score"]:
             merged[key] = item
-    ranked = sorted(merged.values(), key=lambda row: -row["match_score"])[:limit]
+    ranked = sorted(merged.values(),
+                    key=lambda row: (-row["match_score"], -int(bool(row.get("pmid_verified")))))[:limit]
     best = float(ranked[0]["match_score"]) if ranked else 0.0
-    exact = bool(ranked) and (kind in ("doi", "pmid") or best >= 0.85)
+    if kind == "pmid":
+        exact = any(bool(item.get("pmid_verified")) for item in ranked)
+    else:
+        exact = bool(ranked) and (kind == "doi" or best >= 0.85)
     for item in ranked:
-        item["exact_hit"] = bool(kind in ("doi", "pmid")) or item["match_score"] >= 0.85
+        if kind == "doi":
+            item["exact_hit"] = True
+        elif kind == "pmid":
+            item["exact_hit"] = bool(item.get("pmid_verified"))
+        else:
+            item["exact_hit"] = item["match_score"] >= 0.85
 
     if enrich_pdf:  # 只对缺 PDF 的 Top 2 补 Unpaywall，控制请求数
         async with httpx.AsyncClient(follow_redirects=True) as client:
@@ -1944,10 +2005,17 @@ async def lookup_paper_exact(query: str, storage: Any = None, limit: int = 5,
         except Exception as exc:  # noqa: BLE001
             diag.note(f"精准直查入库已降级跳过（{type(exc).__name__}）")
 
+    if exact:
+        message = ""
+    elif kind == "pmid":
+        message = ("未找到能自证该 PMID 的文献（返回结果未提供 PMID 或 PMID 不一致），"
+                   "以下仅为最接近候选，请核对")
+    else:
+        message = "未找到完全匹配文献，以下为最接近候选，请核对"
     return dict(query=parsed["raw"], query_type=kind, normalized=value,
                 exact_hit=exact, best_score=best, candidates=ranked,
                 local_hits=len(local_rows), used_remote=used_remote,
-                message="" if exact else "未找到完全匹配文献，以下为最接近候选，请核对",
+                message=message,
                 diagnostics=_lookup_diag(diag, {"local_hits": len(local_rows),
                                                 "used_remote": used_remote}))
 

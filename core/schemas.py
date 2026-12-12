@@ -201,6 +201,9 @@ class PaperCandidate(BaseModel):
     work_type: Optional[str] = None
     cited_by_count: int = 0
     doi: Optional[str] = None
+    # v2.3.1：PubMed / OpenAlex 明确给出的 PMID（纯数字），仅用于直查精确匹配校验，
+    # 不进 LLM 白名单（to_llm_payload 刻意不含），也不落 papers 表。
+    pmid: Optional[str] = None
     source: str = "unknown"
 
     # ↓↓↓ 真实网络地址：严禁进入 LLM prompt ↓↓↓

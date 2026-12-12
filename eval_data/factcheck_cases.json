@@ -1,0 +1,194 @@
+[
+  {
+    "id": "paper_01.pdf-support",
+    "paper_file": "paper_01.pdf",
+    "ref": 1,
+    "label": "supported",
+    "transform": "原文原句",
+    "sentence": "The rise of Carbapenem-resistant Enterobacterales (CRE) represents an increasing threat to patient safety and healthcare systems worldwide."
+  },
+  {
+    "id": "paper_01.pdf-overreach",
+    "paper_file": "paper_01.pdf",
+    "ref": 1,
+    "label": "misuse",
+    "transform": "原句 + 过度引申",
+    "sentence": "Citrobacter spp., long considered not to be a classical nosocomial pathogen, in contrast to Klebsiella pneumoniae and Escherichia coli, is fast gaining importance as a clinical multidrug-resistant pathogen. These findings therefore prove that the same effect holds in every patient population and should be adopted as universal standard practice."
+  },
+  {
+    "id": "paper_01.pdf-tamper",
+    "paper_file": "paper_01.pdf",
+    "ref": 1,
+    "label": "misuse",
+    "transform": "百分比 10%→20%",
+    "sentence": "They accounted for 20%, 17% and 14% of all carbapenemase-producing CRE detected in 2017, 2018 and 2019, respectively. The carbapenemase genes were almost exclusively located on plasmids. The high genomic diversity of C. freundii is represented by 22 ST-types."
+  },
+  {
+    "id": "paper_02.pdf-support",
+    "paper_file": "paper_02.pdf",
+    "ref": 2,
+    "label": "supported",
+    "transform": "原文原句",
+    "sentence": "Background: Due to the critical condition and poor immunity of patients, the intensive care unit (ICU) has always been the main hospital source of multidrug-resistant bacteria."
+  },
+  {
+    "id": "paper_02.pdf-overreach",
+    "paper_file": "paper_02.pdf",
+    "ref": 2,
+    "label": "misuse",
+    "transform": "原句 + 过度引申",
+    "sentence": "In recent years, with the large-scale use of antibiotics, the detection rate and mortality of carbapenem-resistant Klebsiella pneumoniae (CRKP) have gradually increased. These findings therefore prove that the same effect holds in every patient population and should be adopted as universal standard practice."
+  },
+  {
+    "id": "paper_02.pdf-tamper",
+    "paper_file": "paper_02.pdf",
+    "ref": 2,
+    "label": "misuse",
+    "transform": "计数 51→52",
+    "sentence": "Methods: A total of 52 non-duplicated CRKP samples isolated from the ICU were collected from July 2018-July 2020."
+  },
+  {
+    "id": "paper_03.pdf-support",
+    "paper_file": "paper_03.pdf",
+    "ref": 3,
+    "label": "supported",
+    "transform": "原文原句",
+    "sentence": "Recent reports indicate that respiratory infectious diseases were suppressed during the novel coronavirus disease-2019 (COVID-19) pandemic."
+  },
+  {
+    "id": "paper_03.pdf-overreach",
+    "paper_file": "paper_03.pdf",
+    "ref": 3,
+    "label": "misuse",
+    "transform": "原句 + 过度引申",
+    "sentence": "COVID-19 led to behavioral changes aimed to control droplet transmission or contact transmission. These findings therefore prove that the same effect holds in every patient population and should be adopted as universal standard practice."
+  },
+  {
+    "id": "paper_03.pdf-tamper",
+    "paper_file": "paper_03.pdf",
+    "ref": 3,
+    "label": "misuse",
+    "transform": "计数 19→20",
+    "sentence": "Recent reports indicate that respiratory infectious diseases were suppressed during the novel coronavirus disease-2019 (COVID-20) pandemic."
+  },
+  {
+    "id": "paper_04.pdf-support",
+    "paper_file": "paper_04.pdf",
+    "ref": 4,
+    "label": "supported",
+    "transform": "原文原句",
+    "sentence": "OBJECTIVE: Effective antimicrobial containment strategies such as Antimicrobial Stewardship Programs (ASPs) require comprehensive data on antibiotics use which are scarce in Ethiopia."
+  },
+  {
+    "id": "paper_04.pdf-overreach",
+    "paper_file": "paper_04.pdf",
+    "ref": 4,
+    "label": "misuse",
+    "transform": "原句 + 过度引申",
+    "sentence": "This study sought to assess antibiotics use and healthcare-associated infections (HCAIs) in Ethiopian public hospitals. These findings therefore prove that the same effect holds in every patient population and should be adopted as universal standard practice."
+  },
+  {
+    "id": "paper_04.pdf-tamper",
+    "paper_file": "paper_04.pdf",
+    "ref": 4,
+    "label": "misuse",
+    "transform": "计数 08→9",
+    "sentence": "PARTICIPANTS: All patients admitted to adult and paediatric inpatient and emergency wards before or at 9:00 on the survey date were enrolled."
+  },
+  {
+    "id": "paper_05.pdf-support",
+    "paper_file": "paper_05.pdf",
+    "ref": 5,
+    "label": "supported",
+    "transform": "原文原句",
+    "sentence": "BACKGROUND: Carbapenem-resistant Enterobacteriaceae (CRE) and Extended-spectrum beta-lactamase (ESBL) production among Gram-negative Enterobacteriaceae is an increasing global challenge due to the high morbidity and mortality associated with their infections, especially in developing countries where there are little antibiotic treatment options."
+  },
+  {
+    "id": "paper_05.pdf-overreach",
+    "paper_file": "paper_05.pdf",
+    "ref": 5,
+    "label": "misuse",
+    "transform": "原句 + 过度引申",
+    "sentence": "Despite these challenges, few studies in Ghana have described the burden of CRE. These findings therefore prove that the same effect holds in every patient population and should be adopted as universal standard practice."
+  },
+  {
+    "id": "paper_05.pdf-tamper",
+    "paper_file": "paper_05.pdf",
+    "ref": 5,
+    "label": "misuse",
+    "transform": "追加无据倍数（兜底篡改）",
+    "sentence": "METHODOLOGY/PRINCIPAL FINDINGS: Enterobacteriaceae isolates were collected from April to July 2019 at the bacteriology unit of CCTH using a consecutive sampling method. The effect size was 3.7-fold higher than reported."
+  },
+  {
+    "id": "paper_06.pdf-support",
+    "paper_file": "paper_06.pdf",
+    "ref": 6,
+    "label": "supported",
+    "transform": "原文原句",
+    "sentence": "Recently, colistin and carbapenem-resistant hypervirulent Klebsiella pneumoniae (CCR-hvKP) has been observed sporadically."
+  },
+  {
+    "id": "paper_06.pdf-overreach",
+    "paper_file": "paper_06.pdf",
+    "ref": 6,
+    "label": "misuse",
+    "transform": "原句 + 过度引申",
+    "sentence": "The aim of this study was to report a nosocomial outbreak due to CCR-hvKP, so as to control the transmission of CCR-hvKP and prevent future outbreaks. These findings therefore prove that the same effect holds in every patient population and should be adopted as universal standard practice."
+  },
+  {
+    "id": "paper_06.pdf-tamper",
+    "paper_file": "paper_06.pdf",
+    "ref": 6,
+    "label": "misuse",
+    "transform": "百分比 60%→30%",
+    "sentence": "Five cases infected with CCR-hvKP were identified with a high attributable mortality rate of 30% in the patients."
+  },
+  {
+    "id": "paper_07.pdf-support",
+    "paper_file": "paper_07.pdf",
+    "ref": 7,
+    "label": "supported",
+    "transform": "原文原句",
+    "sentence": "In 2018, the World Health Organization recommended a 6-month four-drug regimen (rifampicin, ethambutol, pyrazinamide, and levofloxacin) for the treatment of isoniazid-monoresistant tuberculosis. However, the regimen had very low certainty."
+  },
+  {
+    "id": "paper_07.pdf-overreach",
+    "paper_file": "paper_07.pdf",
+    "ref": 7,
+    "label": "misuse",
+    "transform": "原句 + 过度引申",
+    "sentence": "This cohort study assessed the impact of fluoroquinolone use and initial baseline regimen on treatment effectiveness in isoniazid-monoresistant tuberculosis. These findings therefore prove that the same effect holds in every patient population and should be adopted as universal standard practice."
+  },
+  {
+    "id": "paper_07.pdf-tamper",
+    "paper_file": "paper_07.pdf",
+    "ref": 7,
+    "label": "misuse",
+    "transform": "计数 6→7",
+    "sentence": "In 2018, the World Health Organization recommended a 7-month four-drug regimen (rifampicin, ethambutol, pyrazinamide, and levofloxacin) for the treatment of isoniazid-monoresistant tuberculosis. However, the regimen had very low certainty."
+  },
+  {
+    "id": "paper_08.pdf-support",
+    "paper_file": "paper_08.pdf",
+    "ref": 8,
+    "label": "supported",
+    "transform": "原文原句",
+    "sentence": "The emergence of antimicrobial-resistant organisms at the human-animal-environment interface has raised global concern prompting governments and various stakeholders to take action."
+  },
+  {
+    "id": "paper_08.pdf-overreach",
+    "paper_file": "paper_08.pdf",
+    "ref": 8,
+    "label": "misuse",
+    "transform": "原句 + 过度引申",
+    "sentence": "As a part of the stewardship initiative, Canadian turkey producers have implemented an antimicrobial use (AMU) strategy to manage antimicrobial resistance (AMR) in their sector. These findings therefore prove that the same effect holds in every patient population and should be adopted as universal standard practice."
+  },
+  {
+    "id": "paper_08.pdf-tamper",
+    "paper_file": "paper_08.pdf",
+    "ref": 8,
+    "label": "misuse",
+    "transform": "追加无据倍数（兜底篡改）",
+    "sentence": "The total AMU (measured in mg/kg turkey biomass) significantly decreased in all provinces/regions in 2020 and 2021. The effect size was 3.7-fold higher than reported."
+  }
+]

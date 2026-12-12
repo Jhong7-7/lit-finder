@@ -107,7 +107,7 @@ scripts/               辅助脚本
   ├─ sandbox_v22.py        云端环境沙盒实测（v2.2）
   ├─ check_cloud_boot.py   部署前云端冷启动自检
   └─ start-litfinder.cmd   Windows 一键启动
-tests/                 14 套回归自检（共 1334 项断言）
+tests/                 14 套回归自检（共 1355 项断言）
 ```
 
 ---
@@ -218,20 +218,20 @@ tests/                 14 套回归自检（共 1334 项断言）
 
 ## ✅ 自检
 
-14 套脚本共 **1334 项**断言，全部使用临时目录 / `:memory:` 与 Mock LLM，不污染本地库：
+14 套脚本共 **1355 项**断言，全部使用临时目录 / `:memory:` 与 Mock LLM，不污染本地库：
 
 ```bash
 .venv\Scripts\python.exe tests/check_fixes.py            # 44 项 基础回归
 .venv\Scripts\python.exe tests/check_m1_storage.py       # 71 项 持久化 / FTS5 / 0-Token 缓存
 .venv\Scripts\python.exe tests/check_m2_graph.py         # 111 项 引文滚雪球
-.venv\Scripts\python.exe tests/check_m3_fulltext.py      # 154 项 全文解析与句级溯源
+.venv\Scripts\python.exe tests/check_m3_fulltext.py      # 163 项 全文解析与句级溯源
 .venv\Scripts\python.exe tests/check_m4_analyzer.py      # 128 项 共识雷达与引文体检
 .venv\Scripts\python.exe tests/check_outline.py          # 102 项 大纲配文献与引文
 .venv\Scripts\python.exe tests/check_outline_regen.py    # 37 项 单节重生成
 .venv\Scripts\python.exe tests/check_resources.py        # 55 项 资源抓取
 .venv\Scripts\python.exe tests/check_upgrade.py          # 89 项 增量回归
 .venv\Scripts\python.exe tests/check_v13.py              # 147 项 配置中心与双通道接口
-.venv\Scripts\python.exe tests/check_v161_quality.py     # 73 项 直查 / Embedding / SSRF 门禁
+.venv\Scripts\python.exe tests/check_v161_quality.py     # 85 项 直查 / Embedding / SSRF 门禁
 .venv\Scripts\python.exe tests/check_v20_cloud.py        # 105 项 云端鉴权与配额
 .venv\Scripts\python.exe tests/check_v21_ui.py           # 101 项 UI 主题 / 吉祥物 / 术语
 .venv\Scripts\python.exe tests/check_v22_vip.py          # 117 项 特邀账户 / 名额池 / 沙盒回归

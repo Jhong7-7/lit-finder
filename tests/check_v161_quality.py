@@ -190,6 +190,82 @@ check("直查兼容 Diagnostics 实例（同一对象累计诊断）",
       r_inst["count"] == 1 and len(diag_inst.notes) >= 1
       and r_inst["diagnostics"]["notes"] == diag_inst.notes, str(diag_inst.notes)[:80])
 
+# --------------------------------------------------------------------------- #
+# [B] v2.3.1 修复回归：PMID 假阳性 + 标题前后缀清洗
+# --------------------------------------------------------------------------- #
+print("\n[A2] v2.3.1：PMID 必须自证、标题前后缀清洗")
+
+TARGET_PMID = "34150672"
+
+
+async def fake_pmid_remote(kind: str, value: str, email: str, pubmed: bool, diag: Any, limit: int):
+    """替身远端：模拟真实故障——OpenAlex 先回一篇同分但无 PMID 的无关文献，
+    PubMed 再回真正的目标文献（带 PMID）。"""
+    return [
+        PaperCandidate(title="Unrelated openalex noise on the same topic",
+                       doi="10.5555/noise-pmid", year=2021, source="openalex"),
+        PaperCandidate(title="Target article that self certifies its PMID", doi="10.1000/target",
+                       pmid=TARGET_PMID, year=2021, source="pubmed"),
+    ]
+
+
+async def fake_pmid_conflict(kind: str, value: str, email: str, pubmed: bool, diag: Any, limit: int):
+    """替身远端：所有候选都给了一个「不一致」的 PMID，或干脆没给 PMID。"""
+    return [
+        PaperCandidate(title="Wrong article with a different PMID", doi="10.5555/wrong",
+                       pmid="99999999", year=2020, source="pubmed"),
+        PaperCandidate(title="Article without any PMID evidence", doi="10.5555/none",
+                       year=2020, source="openalex"),
+    ]
+
+
+_orig_remote = rv._remote_lookup
+rv._remote_lookup = fake_pmid_remote  # type: ignore[assignment]
+r_pmid_ok = asyncio.run(lookup_paper_exact(f"PMID: {TARGET_PMID}", storage=store,
+                                           pubmed_enabled=True, enrich_pdf=False))
+top_pmid = r_pmid_ok["candidates"][0]
+check("PMID 直查：自证一致的文献才拿 1.0 且排第一",
+      r_pmid_ok["exact_hit"] and top_pmid["match_score"] == 1.0
+      and top_pmid["pmid"] == TARGET_PMID and top_pmid["match_label"] == "精确匹配",
+      f"{top_pmid['match_label']}/{top_pmid['match_score']}")
+check("PMID 直查：无 PMID 佐证的候选被压到 0 分且不标精确",
+      all(c["match_score"] == 0.0 and c["exact_hit"] is False and c["match_label"] != "精确匹配"
+          for c in r_pmid_ok["candidates"] if c.get("pmid") != TARGET_PMID),
+      str([(c["match_score"], c["match_label"]) for c in r_pmid_ok["candidates"]]))
+
+rv._remote_lookup = fake_pmid_conflict  # type: ignore[assignment]
+r_pmid_bad = asyncio.run(lookup_paper_exact(TARGET_PMID, storage=store,
+                                           pubmed_enabled=True, enrich_pdf=False))
+check("PMID 冲突 / 缺佐证：exact_hit=False 且给出可定位提示",
+      r_pmid_bad["exact_hit"] is False
+      and not any(c["exact_hit"] for c in r_pmid_bad["candidates"])
+      and "PMID" in str(r_pmid_bad["message"]), str(r_pmid_bad["message"])[:60])
+check("PMID 冲突：不把「PMID 不一致」的候选标成精确匹配",
+      all(c["match_label"] != "精确匹配" and c["match_score"] == 0.0
+          for c in r_pmid_bad["candidates"]), str(r_pmid_bad["best_score"]))
+check("normalize_pmid 归一化 URL / 前缀 / 裸数字",
+      rv.normalize_pmid("https://pubmed.ncbi.nlm.nih.gov/34150672/") == TARGET_PMID
+      and rv.normalize_pmid(f"PMID:{TARGET_PMID}") == TARGET_PMID
+      and rv.normalize_pmid(TARGET_PMID) == TARGET_PMID
+      and rv.normalize_pmid("") == "", "")
+rv._remote_lookup = _orig_remote  # type: ignore[assignment]
+
+title_cases = [
+    ("论文标题：Nanodiamond thermometry in living cells", "Nanodiamond thermometry in living cells"),
+    ("文章标题: Nanodiamond thermometry in living cells", "Nanodiamond thermometry in living cells"),
+    ("文献标题：Nanodiamond thermometry in living cells（原文）", "Nanodiamond thermometry in living cells"),
+    ("题目：Nanodiamond thermometry in living cells - 原文", "Nanodiamond thermometry in living cells"),
+    ("Nanodiamond thermometry in living cells [原文]", "Nanodiamond thermometry in living cells"),
+    ("Nanodiamond thermometry in living cells. ", "Nanodiamond thermometry in living cells"),
+]
+for raw, want in title_cases:
+    got = parse_lookup_query(raw)
+    check(f"标题清洗 {raw[:30]!r}", got["kind"] == "title" and got["value"] == want,
+          f"{got['kind']}:{got['value']}")
+check("标题清洗不会误删正文里的括注",
+      parse_lookup_query("Title: A study of 原文写作 patterns in cells")["value"]
+      == "A study of 原文写作 patterns in cells", "")
+
 # 热修复回归（v1.6.1-hotfix2）：render_lookup_tab 引文渲染链 —— GB/T 7714 / APA 7 / BibTeX 对直查结果输出非空，绝不抛 NameError/TypeError
 from core.exporters import apa_entry, gbt7714_entry, to_bibtex_aligned  # noqa: E402
 _c0 = r_title["candidates"][0]

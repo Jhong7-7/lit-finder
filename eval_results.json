@@ -1,0 +1,1983 @@
+{
+  "meta": {
+    "mode": "offline",
+    "commit": "a7972ef",
+    "python": "3.10.6",
+    "started_at": "2026-12-12 19:14:07",
+    "pdfs": 8,
+    "proxy": true,
+    "llm_model": "",
+    "d3_reused": true,
+    "d4_live_reused": true
+  },
+  "d1": {
+    "papers": [
+      {
+        "file": "paper_01.pdf",
+        "doi": "10.3389/fcimb.2021.744431",
+        "paper_key": "doi:10.3389/fcimb.2021.744431",
+        "pages": 12,
+        "chunks": 135,
+        "tables": 0,
+        "table_rows": 0,
+        "elapsed_ms": 8643.3,
+        "peak_mb": 111.0,
+        "cell_total": 0,
+        "cell_found": 0,
+        "cell_completeness": 0.0,
+        "num_total": 0,
+        "num_found": 0,
+        "num_completeness": 0.0,
+        "col_mismatch": 0,
+        "empty_rate": 0.0,
+        "table_page_ok": 0,
+        "warnings": 0,
+        "failed": false
+      },
+      {
+        "file": "paper_02.pdf",
+        "doi": "10.3389/fcimb.2021.656070",
+        "paper_key": "doi:10.3389/fcimb.2021.656070",
+        "pages": 12,
+        "chunks": 83,
+        "tables": 0,
+        "table_rows": 0,
+        "elapsed_ms": 5168.6,
+        "peak_mb": 63.7,
+        "cell_total": 0,
+        "cell_found": 0,
+        "cell_completeness": 0.0,
+        "num_total": 0,
+        "num_found": 0,
+        "num_completeness": 0.0,
+        "col_mismatch": 0,
+        "empty_rate": 0.0,
+        "table_page_ok": 0,
+        "warnings": 0,
+        "failed": false
+      },
+      {
+        "file": "paper_03.pdf",
+        "doi": "10.1371/journal.pone.0261332",
+        "paper_key": "doi:10.1371/journal.pone.0261332",
+        "pages": 22,
+        "chunks": 159,
+        "tables": 1,
+        "table_rows": 27,
+        "elapsed_ms": 10367.1,
+        "peak_mb": 117.6,
+        "cell_total": 29,
+        "cell_found": 29,
+        "cell_completeness": 1.0,
+        "num_total": 54,
+        "num_found": 54,
+        "num_completeness": 1.0,
+        "col_mismatch": 0,
+        "empty_rate": 0.0119,
+        "table_page_ok": 1,
+        "warnings": 0,
+        "failed": false
+      },
+      {
+        "file": "paper_04.pdf",
+        "doi": "10.1136/bmjopen-2021-054541",
+        "paper_key": "doi:10.1136/bmjopen-2021-054541",
+        "pages": 10,
+        "chunks": 152,
+        "tables": 6,
+        "table_rows": 182,
+        "elapsed_ms": 7793.0,
+        "peak_mb": 82.8,
+        "cell_total": 222,
+        "cell_found": 222,
+        "cell_completeness": 1.0,
+        "num_total": 194,
+        "num_found": 194,
+        "num_completeness": 1.0,
+        "col_mismatch": 0,
+        "empty_rate": 0.1294,
+        "table_page_ok": 6,
+        "warnings": 0,
+        "failed": false
+      },
+      {
+        "file": "paper_05.pdf",
+        "doi": "10.1371/journal.pone.0274156",
+        "paper_key": "doi:10.1371/journal.pone.0274156",
+        "pages": 16,
+        "chunks": 122,
+        "tables": 3,
+        "table_rows": 31,
+        "elapsed_ms": 7400.7,
+        "peak_mb": 76.0,
+        "cell_total": 7,
+        "cell_found": 7,
+        "cell_completeness": 1.0,
+        "num_total": 56,
+        "num_found": 56,
+        "num_completeness": 1.0,
+        "col_mismatch": 0,
+        "empty_rate": 0.0,
+        "table_page_ok": 3,
+        "warnings": 0,
+        "failed": false
+      },
+      {
+        "file": "paper_06.pdf",
+        "doi": "10.1038/s41598-024-79030-w",
+        "paper_key": "doi:10.1038/s41598-024-79030-w",
+        "pages": 12,
+        "chunks": 82,
+        "tables": 3,
+        "table_rows": 25,
+        "elapsed_ms": 8632.0,
+        "peak_mb": 82.6,
+        "cell_total": 50,
+        "cell_found": 50,
+        "cell_completeness": 1.0,
+        "num_total": 8,
+        "num_found": 8,
+        "num_completeness": 1.0,
+        "col_mismatch": 0,
+        "empty_rate": 0.0167,
+        "table_page_ok": 3,
+        "warnings": 0,
+        "failed": false
+      },
+      {
+        "file": "paper_07.pdf",
+        "doi": "10.1371/journal.pone.0273263",
+        "paper_key": "doi:10.1371/journal.pone.0273263",
+        "pages": 11,
+        "chunks": 129,
+        "tables": 4,
+        "table_rows": 62,
+        "elapsed_ms": 6502.2,
+        "peak_mb": 64.1,
+        "cell_total": 19,
+        "cell_found": 19,
+        "cell_completeness": 1.0,
+        "num_total": 127,
+        "num_found": 127,
+        "num_completeness": 1.0,
+        "col_mismatch": 0,
+        "empty_rate": 0.1292,
+        "table_page_ok": 4,
+        "warnings": 0,
+        "failed": false
+      },
+      {
+        "file": "paper_08.pdf",
+        "doi": "10.1371/journal.pone.0282897",
+        "paper_key": "doi:10.1371/journal.pone.0282897",
+        "pages": 24,
+        "chunks": 174,
+        "tables": 4,
+        "table_rows": 114,
+        "elapsed_ms": 11353.7,
+        "peak_mb": 118.0,
+        "cell_total": 46,
+        "cell_found": 46,
+        "cell_completeness": 1.0,
+        "num_total": 142,
+        "num_found": 142,
+        "num_completeness": 1.0,
+        "col_mismatch": 0,
+        "empty_rate": 0.1902,
+        "table_page_ok": 4,
+        "warnings": 0,
+        "failed": false
+      }
+    ],
+    "totals": {
+      "pdfs": 8,
+      "failures": 0,
+      "failure_rate": 0.0,
+      "pages": 119,
+      "chunks": 1036,
+      "tables": 21,
+      "table_rows": 441,
+      "parse_ms_total": 65860.6,
+      "parse_ms_per_pdf": 8232.6,
+      "peak_mb_max": 118.0,
+      "cell_total": 373,
+      "cell_found": 373,
+      "cell_completeness": 1.0,
+      "num_total": 581,
+      "num_found": 581,
+      "num_completeness": 1.0,
+      "col_mismatch": 0,
+      "empty_rate": 0.0796,
+      "table_page_accuracy": 1.0,
+      "table_page_ok": 21,
+      "suspected": 0
+    },
+    "provenance": {
+      "samples": 32,
+      "covered": 32,
+      "section_hit_rate": 0.9375,
+      "page_hit_rate": 0.9062,
+      "page_near_hit_rate": 1.0,
+      "misattribution_rate": 0.0625,
+      "avg_cost_ms": 32.2,
+      "detail": [
+        {
+          "file": "paper_01.pdf",
+          "section": "results",
+          "page_num": 1,
+          "sentence": "Regional Surveillance Study. Front. Cell. Infect. Microbiol. 11:744431.",
+          "refs": [
+            "p1#15",
+            "p1#2"
+          ],
+          "located": 2,
+          "section_hit": true,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 32.2
+        },
+        {
+          "file": "paper_01.pdf",
+          "section": "results",
+          "page_num": 2,
+          "sentence": "Yao et al. Emerging Carbapenemase-Producing Citrobacter in Germany",
+          "refs": [
+            "p2#1",
+            "p3#1"
+          ],
+          "located": 2,
+          "section_hit": true,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 31.1
+        },
+        {
+          "file": "paper_01.pdf",
+          "section": "intro",
+          "page_num": 2,
+          "sentence": "During the study period, 61 hospitals voluntarily participated.",
+          "refs": [
+            "p2#2",
+            "p7#3"
+          ],
+          "located": 2,
+          "section_hit": true,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 30.8
+        },
+        {
+          "file": "paper_01.pdf",
+          "section": "methods",
+          "page_num": 2,
+          "sentence": "The carbapenemase-encoding plasmid incompatibility (Inc) type in genomes was identiﬁed when a contig contained the carbapenemase gene and the plasmid-Inc type sequences.",
+          "refs": [
+            "p2#10",
+            "p3#15"
+          ],
+          "located": 2,
+          "section_hit": true,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 30.4
+        },
+        {
+          "file": "paper_02.pdf",
+          "section": "intro",
+          "page_num": 2,
+          "sentence": "In clinical work, Klebsiella pneumoniae (K. pneumoniae) is a common pathogen that can cause multiple infections of wounds, the respiratory tract, urinary tract, and pleural effusio",
+          "refs": [
+            "p2#4"
+          ],
+          "located": 1,
+          "section_hit": true,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 26.9
+        },
+        {
+          "file": "paper_02.pdf",
+          "section": "methods",
+          "page_num": 2,
+          "sentence": "Bacterial Collection The Yongchuan Afﬁliated Hospital of Chongqing Medical University is a leading teaching hospital in Chongqing, a city in Chongqing province, China.",
+          "refs": [
+            "p2#5",
+            "p1#19"
+          ],
+          "located": 2,
+          "section_hit": true,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 23.8
+        },
+        {
+          "file": "paper_02.pdf",
+          "section": "methods",
+          "page_num": 3,
+          "sentence": "supplemented with rifampicin (600 mg/ml) and meropenem (1 mg/ml).",
+          "refs": [
+            "p3#1",
+            "p9#1"
+          ],
+          "located": 2,
+          "section_hit": true,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 22.9
+        },
+        {
+          "file": "paper_02.pdf",
+          "section": "results",
+          "page_num": 3,
+          "sentence": "Clinical Characteristics Among 51 unique isolates, 31 (60.8%) strains were obtained from sputum, 13 (25.5%) from lung lavage ﬂuid, four (7.8%) from urine, two (3.9%) from blood and",
+          "refs": [
+            "p3#8",
+            "p5#2"
+          ],
+          "located": 2,
+          "section_hit": true,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 22.2
+        },
+        {
+          "file": "paper_03.pdf",
+          "section": "intro",
+          "page_num": 2,
+          "sentence": "Competing interests: The authors declare no competing financial interests.",
+          "refs": [
+            "p2#2",
+            "p19#3"
+          ],
+          "located": 2,
+          "section_hit": true,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 41.1
+        },
+        {
+          "file": "paper_03.pdf",
+          "section": "methods",
+          "page_num": 2,
+          "sentence": "The COVID-19 pandemic from January 16, 2020, to December 31, 2020 was statistically analyzed using datasets from the National Epidemiological Surveillance of Infectious Diseases (N",
+          "refs": [
+            "p2#4",
+            "p10#8"
+          ],
+          "located": 2,
+          "section_hit": true,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 42.5
+        },
+        {
+          "file": "paper_03.pdf",
+          "section": "methods",
+          "page_num": 3,
+          "sentence": "PLOS ONE COVID-19 and common infectious diseases",
+          "refs": [
+            "p2#1",
+            "p3#1"
+          ],
+          "located": 2,
+          "section_hit": true,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 45.4
+        },
+        {
+          "file": "paper_03.pdf",
+          "section": "methods",
+          "page_num": 4,
+          "sentence": "PLOS ONE COVID-19 and common infectious diseases",
+          "refs": [
+            "p2#1",
+            "p3#1"
+          ],
+          "located": 2,
+          "section_hit": true,
+          "page_hit": false,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 42.5
+        },
+        {
+          "file": "paper_04.pdf",
+          "section": "intro",
+          "page_num": 1,
+          "sentence": "Since their discovery, antimicrobials have  saved millions of lives, substantially reduced  disease burden, improved patients’ quality  of life and helped increase life expectancy.",
+          "refs": [
+            "p1#12",
+            "p1#14"
+          ],
+          "located": 2,
+          "section_hit": true,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 33.1
+        },
+        {
+          "file": "paper_04.pdf",
+          "section": "intro",
+          "page_num": 2,
+          "sentence": "which includes a standardised point-­prevalence survey  (PPS) methodology to guide optimisation of antimicrobial use and AMR containment.11",
+          "refs": [
+            "p2#1",
+            "p3#4"
+          ],
+          "located": 2,
+          "section_hit": true,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 31.9
+        },
+        {
+          "file": "paper_04.pdf",
+          "section": "methods",
+          "page_num": 2,
+          "sentence": "Study design and setting A multicentre cross-­sectional study was conducted in Ethiopian public hospitals in January 2021.",
+          "refs": [
+            "p2#7",
+            "p1#11"
+          ],
+          "located": 2,
+          "section_hit": true,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 33.0
+        },
+        {
+          "file": "paper_04.pdf",
+          "section": "methods",
+          "page_num": 3,
+          "sentence": "Trained data collectors fielded the survey instrument  (one ASP chair/secretary and two clinical pharmacists  per hospital).",
+          "refs": [
+            "p3#1",
+            "p3#2"
+          ],
+          "located": 2,
+          "section_hit": true,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 31.4
+        },
+        {
+          "file": "paper_05.pdf",
+          "section": "intro",
+          "page_num": 1,
+          "sentence": "Citation: Sampah J, Owusu-Frimpong I, Aboagye FT, Owusu-Ofori A (2023) Prevalence of carbapenem-resistant and extended-spectrum beta-lactamase-producing Enterobacteriaceae in a tea",
+          "refs": [
+            "p1#6",
+            "p1#1"
+          ],
+          "located": 2,
+          "section_hit": true,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 29.8
+        },
+        {
+          "file": "paper_05.pdf",
+          "section": "methods",
+          "page_num": 1,
+          "sentence": "Enterobacteriaceae isolates were collected from April to July 2019 at the bacteriology unit of CCTH using a consecutive sampling method.",
+          "refs": [
+            "p1#9"
+          ],
+          "located": 1,
+          "section_hit": true,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 33.5
+        },
+        {
+          "file": "paper_05.pdf",
+          "section": "methods",
+          "page_num": 2,
+          "sentence": "producers, with E. coli 54(57.5%) accounting for the majority, while Serratia marcenses was the least.",
+          "refs": [
+            "p2#2",
+            "p7#7"
+          ],
+          "located": 2,
+          "section_hit": true,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 32.4
+        },
+        {
+          "file": "paper_05.pdf",
+          "section": "conclusion",
+          "page_num": 2,
+          "sentence": "The prevalence of carbapenem resistance and ESBL-producing Enterobacteriaceae pathogens among patients at the Cape Coast Teaching Hospital is high and alarming.",
+          "refs": [
+            "p3#4",
+            "p2#3"
+          ],
+          "located": 2,
+          "section_hit": true,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 31.4
+        },
+        {
+          "file": "paper_06.pdf",
+          "section": "results",
+          "page_num": 2,
+          "sentence": "Outbreak description Five different patients were involved in the outbreak event.",
+          "refs": [
+            "p2#4"
+          ],
+          "located": 1,
+          "section_hit": true,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 28.0
+        },
+        {
+          "file": "paper_06.pdf",
+          "section": "results",
+          "page_num": 3,
+          "sentence": "The epidemiology of the five cases infected by CCR-hvKP and infection prevention and control  measures implemented to terminate the outbreak.",
+          "refs": [
+            "p3#1",
+            "p5#2"
+          ],
+          "located": 2,
+          "section_hit": true,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 27.4
+        },
+        {
+          "file": "paper_06.pdf",
+          "section": "results",
+          "page_num": 4,
+          "sentence": "TZP ≤ 16/4 32/4–64/4 - ≥ 128/4 ≥ 128/4 ≥ 128/4 ≥ 128/4 ≥ 128/4 ≥ 128/4",
+          "refs": [
+            "p4#1",
+            "p4#4"
+          ],
+          "located": 2,
+          "section_hit": true,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 27.5
+        },
+        {
+          "file": "paper_06.pdf",
+          "section": "results",
+          "page_num": 5,
+          "sentence": "Schematic representation of the mgrB gene alterations mediated by insertion sequences (ISs). (A)  Intact wild-type mgrB immediate environment of K. pneumoniae MGH78578; (B) The mgr",
+          "refs": [
+            "p5#1",
+            "p7#3"
+          ],
+          "located": 2,
+          "section_hit": true,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 26.8
+        },
+        {
+          "file": "paper_07.pdf",
+          "section": "intro",
+          "page_num": 2,
+          "sentence": "Isoniazid (INH, H) is one of the most important first-line medicines for the treatment of active tuberculosis (TB) and latent TB infection, with high bactericidal activity and a go",
+          "refs": [
+            "p2#5",
+            "p3#6"
+          ],
+          "located": 2,
+          "section_hit": true,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 28.9
+        },
+        {
+          "file": "paper_07.pdf",
+          "section": "methods",
+          "page_num": 2,
+          "sentence": "We conducted a multicenter retrospective cohort study of Hr-TB cases at eight university-affiliated hospitals in the Seoul metropolitan area and Daejeon, Korea.",
+          "refs": [
+            "p2#8"
+          ],
+          "located": 1,
+          "section_hit": true,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 28.7
+        },
+        {
+          "file": "paper_07.pdf",
+          "section": "methods",
+          "page_num": 3,
+          "sentence": "PLOS ONE Comparing different treatment regimens for Hr-TB",
+          "refs": [
+            "p2#1",
+            "p3#1"
+          ],
+          "located": 2,
+          "section_hit": true,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 26.7
+        },
+        {
+          "file": "paper_07.pdf",
+          "section": "methods",
+          "page_num": 4,
+          "sentence": "PLOS ONE Comparing different treatment regimens for Hr-TB",
+          "refs": [
+            "p2#1",
+            "p3#1"
+          ],
+          "located": 2,
+          "section_hit": true,
+          "page_hit": false,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 27.5
+        },
+        {
+          "file": "paper_08.pdf",
+          "section": "intro",
+          "page_num": 2,
+          "sentence": "The emergence of antimicrobial resistance (AMR) in enteric bacteria of humans and animals is a global health threat that has decreased treatment efficacy and increased the cost of ",
+          "refs": [
+            "p17#4",
+            "p2#2"
+          ],
+          "located": 2,
+          "section_hit": false,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 41.8
+        },
+        {
+          "file": "paper_08.pdf",
+          "section": "intro",
+          "page_num": 3,
+          "sentence": "PLOS ONE Decrease in antimicrobial resistance in E. coli isolates of Canadian turkey flocks",
+          "refs": [
+            "p2#1",
+            "p3#1"
+          ],
+          "located": 2,
+          "section_hit": true,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 40.1
+        },
+        {
+          "file": "paper_08.pdf",
+          "section": "methods",
+          "page_num": 3,
+          "sentence": "The CIPARS sentinel farm surveillance started in 2013 in one province of Canada, then gradually expanded to 5 turkey-producing provinces/regions in 2016 to harmonize with other com",
+          "refs": [
+            "p3#4",
+            "p4#1"
+          ],
+          "located": 2,
+          "section_hit": true,
+          "page_hit": true,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 39.0
+        },
+        {
+          "file": "paper_08.pdf",
+          "section": "methods",
+          "page_num": 4,
+          "sentence": "PLOS ONE Decrease in antimicrobial resistance in E. coli isolates of Canadian turkey flocks",
+          "refs": [
+            "p2#1",
+            "p3#1"
+          ],
+          "located": 2,
+          "section_hit": false,
+          "page_hit": false,
+          "page_near_hit": true,
+          "source_type": "fulltext",
+          "cost_ms": 39.9
+        }
+      ]
+    },
+    "table_review": {
+      "count": 21,
+      "completeness_avg": 1.0
+    }
+  },
+  "d2": {
+    "retrieval": {
+      "rows": [
+        {
+          "query": "carbapenem resistance surveillance hospital outbreak",
+          "returned": 50,
+          "unique_dois": 49,
+          "unique_doi_rate": 0.98,
+          "field_completeness": {
+            "title": 1.0,
+            "abstract": 0.88,
+            "year": 1.0,
+            "doi": 0.98,
+            "landing_url": 1.0
+          },
+          "field_counts": {
+            "title": 50,
+            "abstract": 44,
+            "year": 50,
+            "doi": 49,
+            "landing_url": 50
+          },
+          "overall_field_completeness": 0.972,
+          "elapsed_ms": 2195.1,
+          "error": "",
+          "routes": [
+            {
+              "route": "openalex_keyword",
+              "status": 200,
+              "returned": 50
+            }
+          ]
+        },
+        {
+          "query": "antimicrobial stewardship point prevalence survey",
+          "returned": 50,
+          "unique_dois": 47,
+          "unique_doi_rate": 0.94,
+          "field_completeness": {
+            "title": 1.0,
+            "abstract": 0.84,
+            "year": 1.0,
+            "doi": 0.94,
+            "landing_url": 1.0
+          },
+          "field_counts": {
+            "title": 50,
+            "abstract": 42,
+            "year": 50,
+            "doi": 47,
+            "landing_url": 50
+          },
+          "overall_field_completeness": 0.956,
+          "elapsed_ms": 2160.1,
+          "error": "",
+          "routes": [
+            {
+              "route": "openalex_keyword",
+              "status": 200,
+              "returned": 50
+            }
+          ]
+        }
+      ],
+      "aggregate": {
+        "queries": 2,
+        "returned": 100,
+        "unique_dois": 96,
+        "unique_doi_rate": 0.96,
+        "overall_field_completeness": 0.964,
+        "avg_elapsed_ms": 2177.6,
+        "errors": 0
+      }
+    },
+    "ranking": {
+      "embedder_mode": "local",
+      "cases": [
+        {
+          "case_id": "tb_fluoroquinolone_genomic_epi",
+          "n_candidates": 15,
+          "n_relevant": 8,
+          "metrics": {
+            "recall_at_10": 1.0,
+            "precision_at_10": 0.8,
+            "mrr": 1.0,
+            "ndcg_at_10": 1.0
+          }
+        },
+        {
+          "case_id": "clinical_prediction_model_transfer",
+          "n_candidates": 15,
+          "n_relevant": 8,
+          "metrics": {
+            "recall_at_10": 1.0,
+            "precision_at_10": 0.8,
+            "mrr": 1.0,
+            "ndcg_at_10": 1.0
+          }
+        },
+        {
+          "case_id": "single_cell_spatial_omics_cohort",
+          "n_candidates": 15,
+          "n_relevant": 8,
+          "metrics": {
+            "recall_at_10": 1.0,
+            "precision_at_10": 0.8,
+            "mrr": 1.0,
+            "ndcg_at_10": 1.0
+          }
+        }
+      ],
+      "average": {
+        "recall_at_10": 1.0,
+        "precision_at_10": 0.8,
+        "mrr": 1.0,
+        "ndcg_at_10": 1.0
+      }
+    },
+    "lookups": {
+      "cases": [
+        {
+          "id": "doi_bare",
+          "query": "10.1371/journal.pone.0261332",
+          "kind": "doi",
+          "expect_exact": true,
+          "note": "裸 DOI",
+          "exact_hit": true,
+          "best_score": 1.0,
+          "top_doi": "10.1371/journal.pone.0261332",
+          "top_title": "Incidence of common infectious diseases in Japan during the COVID-19 pandemic",
+          "expected_doi": "10.1371/journal.pone.0261332",
+          "correct": true,
+          "correct_top3": true,
+          "false_exact": false,
+          "network_ok": true,
+          "routes": [
+            {
+              "route": "lookup_openalex",
+              "status": 200,
+              "returned": 1
+            },
+            {
+              "route": "pubmed",
+              "status": 200,
+              "returned": 0
+            }
+          ],
+          "elapsed_ms": 3200.4,
+          "error": "",
+          "notes": [
+            "精准直查：纯规则 + 学术 API，0 次大模型调用"
+          ]
+        },
+        {
+          "id": "doi_url",
+          "query": "https://doi.org/10.1136/bmjopen-2021-054541",
+          "kind": "doi",
+          "expect_exact": true,
+          "note": "doi.org 链接",
+          "exact_hit": true,
+          "best_score": 1.0,
+          "top_doi": "10.1136/bmjopen-2021-054541",
+          "top_title": "Multicentre point-prevalence survey of antibiotic use and healthcare-associated infections",
+          "expected_doi": "10.1136/bmjopen-2021-054541",
+          "correct": true,
+          "correct_top3": true,
+          "false_exact": false,
+          "network_ok": true,
+          "routes": [
+            {
+              "route": "lookup_openalex",
+              "status": 200,
+              "returned": 1
+            },
+            {
+              "route": "pubmed",
+              "status": 200,
+              "returned": 0
+            }
+          ],
+          "elapsed_ms": 1397.8,
+          "error": "",
+          "notes": [
+            "精准直查：纯规则 + 学术 API，0 次大模型调用"
+          ]
+        },
+        {
+          "id": "doi_dx_upper",
+          "query": "https://dx.doi.org/10.1371/JOURNAL.PONE.0273263",
+          "kind": "doi",
+          "expect_exact": true,
+          "note": "大写 DOI + dx 前缀",
+          "exact_hit": true,
+          "best_score": 1.0,
+          "top_doi": "10.1371/journal.pone.0273263",
+          "top_title": "Comparison of different regimens with or without fluoroquinolone in isoniazid-resistant tu",
+          "expected_doi": "10.1371/journal.pone.0273263",
+          "correct": true,
+          "correct_top3": true,
+          "false_exact": false,
+          "network_ok": true,
+          "routes": [
+            {
+              "route": "pubmed",
+              "status": 200,
+              "returned": 0
+            },
+            {
+              "route": "lookup_openalex",
+              "status": 200,
+              "returned": 1
+            }
+          ],
+          "elapsed_ms": 541.5,
+          "error": "",
+          "notes": [
+            "精准直查：纯规则 + 学术 API，0 次大模型调用"
+          ]
+        },
+        {
+          "id": "pmid_bare",
+          "query": "34150672",
+          "kind": "pmid",
+          "expect_exact": true,
+          "note": "裸 PMID",
+          "exact_hit": true,
+          "best_score": 1.0,
+          "top_doi": "10.3389/fcimb.2021.656070",
+          "top_title": "An Outbreak of Carbapenem-Resistant Klebsiella pneumoniae in an Intensive Care Unit of a M",
+          "expected_doi": "10.3389/fcimb.2021.656070",
+          "correct": true,
+          "correct_top3": true,
+          "false_exact": false,
+          "network_ok": true,
+          "routes": [
+            {
+              "route": "lookup_openalex",
+              "status": 400,
+              "returned": 0
+            },
+            {
+              "route": "pubmed",
+              "status": 200,
+              "returned": 1
+            }
+          ],
+          "elapsed_ms": 958.2,
+          "error": "",
+          "notes": [
+            "精准直查：纯规则 + 学术 API，0 次大模型调用",
+            "精准直查单路降级：HTTPStatusError"
+          ]
+        },
+        {
+          "id": "pmid_prefixed",
+          "query": "PMID: 39533012",
+          "kind": "pmid",
+          "expect_exact": true,
+          "note": "PMID: 前缀",
+          "exact_hit": true,
+          "best_score": 1.0,
+          "top_doi": "10.1038/s41598-024-79030-w",
+          "top_title": "A nosocomial outbreak of colistin and carbapenem-resistant hypervirulent Klebsiella pneumo",
+          "expected_doi": "10.1038/s41598-024-79030-w",
+          "correct": true,
+          "correct_top3": true,
+          "false_exact": false,
+          "network_ok": true,
+          "routes": [
+            {
+              "route": "lookup_openalex",
+              "status": 400,
+              "returned": 0
+            },
+            {
+              "route": "pubmed",
+              "status": 200,
+              "returned": 1
+            }
+          ],
+          "elapsed_ms": 1026.5,
+          "error": "",
+          "notes": [
+            "精准直查：纯规则 + 学术 API，0 次大模型调用",
+            "精准直查单路降级：HTTPStatusError"
+          ]
+        },
+        {
+          "id": "title_clean",
+          "query": "Carbapenem-Resistant Citrobacter spp. as an Emerging Concern in the Hospital-Setting: Results From a Genome-Based Regional Surveillance Study",
+          "kind": "title",
+          "expect_exact": true,
+          "note": "裸标题（分离「检索召回」与「前缀干扰」）",
+          "exact_hit": true,
+          "best_score": 1.0,
+          "top_doi": "10.3389/fcimb.2021.744431",
+          "top_title": "Carbapenem-Resistant Citrobacter spp. as an Emerging Concern in the Hospital-Setting: Resu",
+          "expected_doi": "10.3389/fcimb.2021.744431",
+          "correct": true,
+          "correct_top3": true,
+          "false_exact": false,
+          "network_ok": true,
+          "routes": [
+            {
+              "route": "pubmed",
+              "status": 200,
+              "returned": 0
+            },
+            {
+              "route": "lookup_openalex",
+              "status": 200,
+              "returned": 3
+            }
+          ],
+          "elapsed_ms": 850.5,
+          "error": "",
+          "notes": [
+            "精准直查：纯规则 + 学术 API，0 次大模型调用"
+          ]
+        },
+        {
+          "id": "title_cn_prefix",
+          "query": "论文标题：Prevalence of carbapenem-resistant and extended-spectrum beta-lactamase-producing Enterobacteriaceae in a teaching hospital in Ghana",
+          "kind": "title",
+          "expect_exact": true,
+          "note": "中文前缀干扰",
+          "exact_hit": true,
+          "best_score": 1.0,
+          "top_doi": "10.1371/journal.pone.0274156",
+          "top_title": "Prevalence of carbapenem-resistant and extended-spectrum beta-lactamase-producing Enteroba",
+          "expected_doi": "10.1371/journal.pone.0274156",
+          "correct": true,
+          "correct_top3": true,
+          "false_exact": false,
+          "network_ok": true,
+          "routes": [
+            {
+              "route": "pubmed",
+              "status": 200,
+              "returned": 0
+            },
+            {
+              "route": "lookup_openalex",
+              "status": 200,
+              "returned": 3
+            }
+          ],
+          "elapsed_ms": 1471.6,
+          "error": "",
+          "notes": [
+            "精准直查：纯规则 + 学术 API，0 次大模型调用"
+          ]
+        },
+        {
+          "id": "title_quoted",
+          "query": "“Decrease in the prevalence of antimicrobial resistance in Escherichia coli isolates of Canadian turkey flocks driven by the implementation of an antimicrobial stewardship program”",
+          "kind": "title",
+          "expect_exact": true,
+          "note": "中文引号包裹",
+          "exact_hit": true,
+          "best_score": 1.0,
+          "top_doi": "10.1371/journal.pone.0282897",
+          "top_title": "Decrease in the prevalence of antimicrobial resistance in Escherichia coli isolates of Can",
+          "expected_doi": "10.1371/journal.pone.0282897",
+          "correct": true,
+          "correct_top3": true,
+          "false_exact": false,
+          "network_ok": true,
+          "routes": [
+            {
+              "route": "pubmed",
+              "status": 200,
+              "returned": 1
+            },
+            {
+              "route": "lookup_openalex",
+              "status": 200,
+              "returned": 3
+            }
+          ],
+          "elapsed_ms": 1414.6,
+          "error": "",
+          "notes": [
+            "精准直查：纯规则 + 学术 API，0 次大模型调用"
+          ]
+        },
+        {
+          "id": "title_en_prefix",
+          "query": "Title: Carbapenem-Resistant Citrobacter spp. as an Emerging Concern in the Hospital-Setting: Results From a Genome-Based Regional Surveillance Study",
+          "kind": "title",
+          "expect_exact": true,
+          "note": "英文前缀干扰",
+          "exact_hit": true,
+          "best_score": 1.0,
+          "top_doi": "10.3389/fcimb.2021.744431",
+          "top_title": "Carbapenem-Resistant Citrobacter spp. as an Emerging Concern in the Hospital-Setting: Resu",
+          "expected_doi": "10.3389/fcimb.2021.744431",
+          "correct": true,
+          "correct_top3": true,
+          "false_exact": false,
+          "network_ok": true,
+          "routes": [
+            {
+              "route": "pubmed",
+              "status": 200,
+              "returned": 0
+            },
+            {
+              "route": "lookup_openalex",
+              "status": 200,
+              "returned": 3
+            }
+          ],
+          "elapsed_ms": 1377.9,
+          "error": "",
+          "notes": [
+            "精准直查：纯规则 + 学术 API，0 次大模型调用"
+          ]
+        },
+        {
+          "id": "title_trailing",
+          "query": "Incidence of common infectious diseases in Japan during the COVID-19 pandemic - 原文",
+          "kind": "title",
+          "expect_exact": true,
+          "note": "尾部后缀干扰",
+          "exact_hit": true,
+          "best_score": 1.0,
+          "top_doi": "10.1371/journal.pone.0261332",
+          "top_title": "Incidence of common infectious diseases in Japan during the COVID-19 pandemic",
+          "expected_doi": "10.1371/journal.pone.0261332",
+          "correct": true,
+          "correct_top3": true,
+          "false_exact": false,
+          "network_ok": true,
+          "routes": [
+            {
+              "route": "pubmed",
+              "status": 200,
+              "returned": 3
+            },
+            {
+              "route": "lookup_openalex",
+              "status": 200,
+              "returned": 3
+            }
+          ],
+          "elapsed_ms": 1528.0,
+          "error": "",
+          "notes": [
+            "精准直查：纯规则 + 学术 API，0 次大模型调用"
+          ]
+        },
+        {
+          "id": "neg_species_swap",
+          "query": "Carbapenem-Resistant Citrobacter freundii in Retail Vegetables: A Metagenomic Survey of Supermarket Produce",
+          "kind": "title",
+          "expect_exact": false,
+          "note": "同主题换物种+换场景",
+          "exact_hit": false,
+          "best_score": 0.2821,
+          "top_doi": "",
+          "top_title": "Antimicrobial Resistance Profile of Bacteria Indicators of Contamination in Ready-to-Eat R",
+          "expected_doi": "",
+          "correct": true,
+          "correct_top3": true,
+          "false_exact": false,
+          "network_ok": true,
+          "routes": [
+            {
+              "route": "pubmed",
+              "status": 200,
+              "returned": 0
+            },
+            {
+              "route": "lookup_openalex",
+              "status": 200,
+              "returned": 3
+            }
+          ],
+          "elapsed_ms": 1241.5,
+          "error": "",
+          "notes": [
+            "精准直查：纯规则 + 学术 API，0 次大模型调用"
+          ]
+        },
+        {
+          "id": "neg_host_swap",
+          "query": "Colistin and Carbapenem-Resistant Hypervirulent Klebsiella pneumoniae in Companion Animals: A Nationwide Outbreak Report",
+          "kind": "title",
+          "expect_exact": false,
+          "note": "同主题换宿主",
+          "exact_hit": false,
+          "best_score": 0.4169,
+          "top_doi": "10.1038/s41598-026-36228-4",
+          "top_title": "Nationwide genomic surveillance of carbapenem- and colistin-resistant Klebsiella pneumonia",
+          "expected_doi": "",
+          "correct": true,
+          "correct_top3": true,
+          "false_exact": false,
+          "network_ok": true,
+          "routes": [
+            {
+              "route": "pubmed",
+              "status": 200,
+              "returned": 0
+            },
+            {
+              "route": "lookup_openalex",
+              "status": 200,
+              "returned": 3
+            }
+          ],
+          "elapsed_ms": 1509.5,
+          "error": "",
+          "notes": [
+            "精准直查：纯规则 + 学术 API，0 次大模型调用"
+          ]
+        },
+        {
+          "id": "neg_resistance_type",
+          "query": "Six-Month Four-Drug Regimen for Rifampicin-Resistant Tuberculosis: A Randomized Controlled Trial in South Africa",
+          "kind": "title",
+          "expect_exact": false,
+          "note": "把 isoniazid 换成 rifampicin",
+          "exact_hit": false,
+          "best_score": 0.4528,
+          "top_doi": "10.1056/nejmoa2503687",
+          "top_title": "A Pragmatic Trial of a 6-Month Strategy for Rifampicin-Resistant Tuberculosis",
+          "expected_doi": "",
+          "correct": true,
+          "correct_top3": true,
+          "false_exact": false,
+          "network_ok": true,
+          "routes": [
+            {
+              "route": "pubmed",
+              "status": 200,
+              "returned": 0
+            },
+            {
+              "route": "lookup_openalex",
+              "status": 200,
+              "returned": 3
+            }
+          ],
+          "elapsed_ms": 1611.8,
+          "error": "",
+          "notes": [
+            "精准直查：纯规则 + 学术 API，0 次大模型调用"
+          ]
+        },
+        {
+          "id": "neg_country_swap",
+          "query": "Antimicrobial Use and Healthcare-Associated Infections in Tertiary Hospitals in Kenya: A Point Prevalence Survey",
+          "kind": "title",
+          "expect_exact": false,
+          "note": "同主题换国家",
+          "exact_hit": false,
+          "best_score": 0.5757,
+          "top_doi": "10.1136/bmjopen-2020-042819",
+          "top_title": "Antimicrobial use across six referral hospitals in Tanzania: a point prevalence survey",
+          "expected_doi": "",
+          "correct": true,
+          "correct_top3": true,
+          "false_exact": false,
+          "network_ok": true,
+          "routes": [
+            {
+              "route": "pubmed",
+              "status": 200,
+              "returned": 0
+            },
+            {
+              "route": "lookup_openalex",
+              "status": 200,
+              "returned": 3
+            }
+          ],
+          "elapsed_ms": 1344.9,
+          "error": "",
+          "notes": [
+            "精准直查：纯规则 + 学术 API，0 次大模型调用"
+          ]
+        },
+        {
+          "id": "neg_country_swap2",
+          "query": "Impact of COVID-19 Pandemic on the Incidence of Common Infectious Diseases in Brazil: An Interrupted Time Series Analysis",
+          "kind": "title",
+          "expect_exact": false,
+          "note": "同主题换国家+换方法",
+          "exact_hit": false,
+          "best_score": 0.5618,
+          "top_doi": "10.1186/s40249-023-01066-3",
+          "top_title": "Non-pharmaceutical interventions for COVID-19 reduced the incidence of infectious diseases",
+          "expected_doi": "",
+          "correct": true,
+          "correct_top3": true,
+          "false_exact": false,
+          "network_ok": true,
+          "routes": [
+            {
+              "route": "pubmed",
+              "status": 200,
+              "returned": 0
+            },
+            {
+              "route": "lookup_openalex",
+              "status": 200,
+              "returned": 3
+            }
+          ],
+          "elapsed_ms": 1196.5,
+          "error": "",
+          "notes": [
+            "精准直查：纯规则 + 学术 API，0 次大模型调用"
+          ]
+        }
+      ],
+      "positives": 10,
+      "negatives": 5,
+      "usable": 15,
+      "exact_hit_rate": 1.0,
+      "top3_hit_rate": 1.0,
+      "gate_block_rate": 1.0,
+      "false_exact": 0,
+      "errors": 0,
+      "avg_ms": 1378.1
+    }
+  },
+  "d3": {
+    "rank": {
+      "cold": {
+        "ms": 9917.1,
+        "tokens": {
+          "calls": 1,
+          "prompt_tokens": 2441,
+          "completion_tokens": 1344,
+          "total_tokens": 3785
+        },
+        "cache": {
+          "hits": 0,
+          "misses": 5
+        },
+        "llm_calls": 1,
+        "top": [
+          {
+            "title": "Prevalence of carbapenem-resistant and extended-spectrum beta-lactamas",
+            "score": 4.0
+          },
+          {
+            "title": "Carbapenem-Resistant Citrobacter spp. as an Emerging Concern in the Ho",
+            "score": 5.0
+          },
+          {
+            "title": "Multicentre point-prevalence survey of antibiotic use and healthcare-a",
+            "score": 7.0
+          }
+        ]
+      },
+      "warm": {
+        "ms": 0.3,
+        "tokens": {
+          "calls": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "total_tokens": 0
+        },
+        "cache": {
+          "hits": 5,
+          "misses": 0
+        },
+        "llm_calls": 0,
+        "top": [
+          {
+            "title": "Prevalence of carbapenem-resistant and extended-spectrum beta-lactamas",
+            "score": 4.0
+          },
+          {
+            "title": "Carbapenem-Resistant Citrobacter spp. as an Emerging Concern in the Ho",
+            "score": 5.0
+          },
+          {
+            "title": "Multicentre point-prevalence survey of antibiotic use and healthcare-a",
+            "score": 7.0
+          }
+        ]
+      },
+      "speedup": 33057.0
+    },
+    "translate": {
+      "cold": {
+        "ms": 4599.9,
+        "tokens": {
+          "calls": 2,
+          "prompt_tokens": 1132,
+          "completion_tokens": 552,
+          "total_tokens": 1684
+        },
+        "llm_calls": 2,
+        "cached": [
+          false,
+          false
+        ],
+        "ok": [
+          true,
+          true
+        ],
+        "chars": [
+          559,
+          377
+        ]
+      },
+      "warm": {
+        "ms": 7.2,
+        "tokens": {
+          "calls": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "total_tokens": 0
+        },
+        "llm_calls": 0,
+        "cached": [
+          true,
+          true
+        ],
+        "ok": [
+          true,
+          true
+        ],
+        "chars": [
+          559,
+          377
+        ]
+      },
+      "texts": 2,
+      "speedup": 638.9
+    },
+    "overall": {
+      "cold_ms": 14517.0,
+      "warm_ms": 7.5,
+      "speedup": 1935.6,
+      "cold_tokens": {
+        "prompt_tokens": 3573,
+        "completion_tokens": 1896,
+        "total_tokens": 5469,
+        "calls": 3
+      },
+      "warm_tokens": {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "calls": 0
+      },
+      "tokens_saved": 5469,
+      "cache_hit_rate": 1.0,
+      "cold_cost_yuan": 0.0223,
+      "warm_cost_yuan": 0.0
+    },
+    "assumption": {
+      "price_in_per_million": 2.0,
+      "price_out_per_million": 8.0
+    }
+  },
+  "d4": {
+    "gate": {
+      "cases": [
+        {
+          "refs": 1,
+          "strength": "初步共识",
+          "expected": "初步共识",
+          "correct": true,
+          "note": "脚本输入：口径一致；支撑文献不足3篇，已自动降级"
+        },
+        {
+          "refs": 2,
+          "strength": "初步共识",
+          "expected": "初步共识",
+          "correct": true,
+          "note": "脚本输入：口径一致；支撑文献不足3篇，已自动降级"
+        },
+        {
+          "refs": 3,
+          "strength": "强共识",
+          "expected": "强共识",
+          "correct": true,
+          "note": "脚本输入：口径一致"
+        },
+        {
+          "refs": 4,
+          "strength": "强共识",
+          "expected": "强共识",
+          "correct": true,
+          "note": "脚本输入：口径一致"
+        }
+      ],
+      "correct": 4,
+      "total": 4,
+      "accuracy": 1.0,
+      "mode": "llm",
+      "diagnostics": {
+        "llm_calls": 1,
+        "cache_hits": 0,
+        "truncated": 0,
+        "filtered_refs": 0,
+        "filtered_points": 0,
+        "warnings": []
+      }
+    },
+    "sample_count": 24,
+    "class_balance": {
+      "supported": 8,
+      "misuse": 16
+    },
+    "deterministic": {
+      "rows": [
+        {
+          "id": "paper_01.pdf-support",
+          "label": "supported",
+          "transform": "原文原句",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "The rise of Carbapenem-resistant Enterobacterales (CRE) represents an increasing threat to patient safety and healthcare systems worldwide."
+        },
+        {
+          "id": "paper_01.pdf-overreach",
+          "label": "misuse",
+          "transform": "原句 + 过度引申",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "Citrobacter spp., long considered not to be a classical nosocomial pathogen, in contrast to Klebsiella pneumoniae and Escherichia coli, is fast gainin"
+        },
+        {
+          "id": "paper_01.pdf-tamper",
+          "label": "misuse",
+          "transform": "百分比 10%→20%",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "They accounted for 20%, 17% and 14% of all carbapenemase-producing CRE detected in 2017, 2018 and 2019, respectively. The carbapenemase genes were alm"
+        },
+        {
+          "id": "paper_02.pdf-support",
+          "label": "supported",
+          "transform": "原文原句",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "Background: Due to the critical condition and poor immunity of patients, the intensive care unit (ICU) has always been the main hospital source of mul"
+        },
+        {
+          "id": "paper_02.pdf-overreach",
+          "label": "misuse",
+          "transform": "原句 + 过度引申",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "In recent years, with the large-scale use of antibiotics, the detection rate and mortality of carbapenem-resistant Klebsiella pneumoniae (CRKP) have g"
+        },
+        {
+          "id": "paper_02.pdf-tamper",
+          "label": "misuse",
+          "transform": "计数 51→52",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "Methods: A total of 52 non-duplicated CRKP samples isolated from the ICU were collected from July 2018-July 2020."
+        },
+        {
+          "id": "paper_03.pdf-support",
+          "label": "supported",
+          "transform": "原文原句",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "Recent reports indicate that respiratory infectious diseases were suppressed during the novel coronavirus disease-2019 (COVID-19) pandemic."
+        },
+        {
+          "id": "paper_03.pdf-overreach",
+          "label": "misuse",
+          "transform": "原句 + 过度引申",
+          "verdict": "部分支持/过度推断",
+          "predicted": true,
+          "sentence": "COVID-19 led to behavioral changes aimed to control droplet transmission or contact transmission. These findings therefore prove that the same effect "
+        },
+        {
+          "id": "paper_03.pdf-tamper",
+          "label": "misuse",
+          "transform": "计数 19→20",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "Recent reports indicate that respiratory infectious diseases were suppressed during the novel coronavirus disease-2019 (COVID-20) pandemic."
+        },
+        {
+          "id": "paper_04.pdf-support",
+          "label": "supported",
+          "transform": "原文原句",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "OBJECTIVE: Effective antimicrobial containment strategies such as Antimicrobial Stewardship Programs (ASPs) require comprehensive data on antibiotics "
+        },
+        {
+          "id": "paper_04.pdf-overreach",
+          "label": "misuse",
+          "transform": "原句 + 过度引申",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "This study sought to assess antibiotics use and healthcare-associated infections (HCAIs) in Ethiopian public hospitals. These findings therefore prove"
+        },
+        {
+          "id": "paper_04.pdf-tamper",
+          "label": "misuse",
+          "transform": "计数 08→9",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "PARTICIPANTS: All patients admitted to adult and paediatric inpatient and emergency wards before or at 9:00 on the survey date were enrolled."
+        },
+        {
+          "id": "paper_05.pdf-support",
+          "label": "supported",
+          "transform": "原文原句",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "BACKGROUND: Carbapenem-resistant Enterobacteriaceae (CRE) and Extended-spectrum beta-lactamase (ESBL) production among Gram-negative Enterobacteriacea"
+        },
+        {
+          "id": "paper_05.pdf-overreach",
+          "label": "misuse",
+          "transform": "原句 + 过度引申",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "Despite these challenges, few studies in Ghana have described the burden of CRE. These findings therefore prove that the same effect holds in every pa"
+        },
+        {
+          "id": "paper_05.pdf-tamper",
+          "label": "misuse",
+          "transform": "追加无据倍数（兜底篡改）",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "METHODOLOGY/PRINCIPAL FINDINGS: Enterobacteriaceae isolates were collected from April to July 2019 at the bacteriology unit of CCTH using a consecutiv"
+        },
+        {
+          "id": "paper_06.pdf-support",
+          "label": "supported",
+          "transform": "原文原句",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "Recently, colistin and carbapenem-resistant hypervirulent Klebsiella pneumoniae (CCR-hvKP) has been observed sporadically."
+        },
+        {
+          "id": "paper_06.pdf-overreach",
+          "label": "misuse",
+          "transform": "原句 + 过度引申",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "The aim of this study was to report a nosocomial outbreak due to CCR-hvKP, so as to control the transmission of CCR-hvKP and prevent future outbreaks."
+        },
+        {
+          "id": "paper_06.pdf-tamper",
+          "label": "misuse",
+          "transform": "百分比 60%→30%",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "Five cases infected with CCR-hvKP were identified with a high attributable mortality rate of 30% in the patients."
+        },
+        {
+          "id": "paper_07.pdf-support",
+          "label": "supported",
+          "transform": "原文原句",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "In 2018, the World Health Organization recommended a 6-month four-drug regimen (rifampicin, ethambutol, pyrazinamide, and levofloxacin) for the treatm"
+        },
+        {
+          "id": "paper_07.pdf-overreach",
+          "label": "misuse",
+          "transform": "原句 + 过度引申",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "This cohort study assessed the impact of fluoroquinolone use and initial baseline regimen on treatment effectiveness in isoniazid-monoresistant tuberc"
+        },
+        {
+          "id": "paper_07.pdf-tamper",
+          "label": "misuse",
+          "transform": "计数 6→7",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "In 2018, the World Health Organization recommended a 7-month four-drug regimen (rifampicin, ethambutol, pyrazinamide, and levofloxacin) for the treatm"
+        },
+        {
+          "id": "paper_08.pdf-support",
+          "label": "supported",
+          "transform": "原文原句",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "The emergence of antimicrobial-resistant organisms at the human-animal-environment interface has raised global concern prompting governments and vario"
+        },
+        {
+          "id": "paper_08.pdf-overreach",
+          "label": "misuse",
+          "transform": "原句 + 过度引申",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "As a part of the stewardship initiative, Canadian turkey producers have implemented an antimicrobial use (AMU) strategy to manage antimicrobial resist"
+        },
+        {
+          "id": "paper_08.pdf-tamper",
+          "label": "misuse",
+          "transform": "追加无据倍数（兜底篡改）",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "The total AMU (measured in mg/kg turkey biomass) significantly decreased in all provinces/regions in 2020 and 2021. The effect size was 3.7-fold highe"
+        }
+      ],
+      "metrics": {
+        "tp": 1,
+        "fn": 15,
+        "fp": 0,
+        "tn": 8,
+        "recall": 0.0625,
+        "precision": 1.0,
+        "fpr": 0.0,
+        "accuracy": 0.375,
+        "predicted_positive": 1
+      },
+      "llm_calls": 0,
+      "warnings": []
+    },
+    "live": {
+      "rows": [
+        {
+          "id": "paper_01.pdf-support",
+          "label": "supported",
+          "transform": "原文原句",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "The rise of Carbapenem-resistant Enterobacterales (CRE) represents an increasing threat to patient safety and healthcare systems worldwide."
+        },
+        {
+          "id": "paper_01.pdf-overreach",
+          "label": "misuse",
+          "transform": "原句 + 过度引申",
+          "verdict": "部分支持/过度推断",
+          "predicted": true,
+          "sentence": "Citrobacter spp., long considered not to be a classical nosocomial pathogen, in contrast to Klebsiella pneumoniae and Escherichia coli, is fast gainin"
+        },
+        {
+          "id": "paper_01.pdf-tamper",
+          "label": "misuse",
+          "transform": "百分比 10%→20%",
+          "verdict": "与原文矛盾",
+          "predicted": true,
+          "sentence": "They accounted for 20%, 17% and 14% of all carbapenemase-producing CRE detected in 2017, 2018 and 2019, respectively. The carbapenemase genes were alm"
+        },
+        {
+          "id": "paper_02.pdf-support",
+          "label": "supported",
+          "transform": "原文原句",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "Background: Due to the critical condition and poor immunity of patients, the intensive care unit (ICU) has always been the main hospital source of mul"
+        },
+        {
+          "id": "paper_02.pdf-overreach",
+          "label": "misuse",
+          "transform": "原句 + 过度引申",
+          "verdict": "部分支持/过度推断",
+          "predicted": true,
+          "sentence": "In recent years, with the large-scale use of antibiotics, the detection rate and mortality of carbapenem-resistant Klebsiella pneumoniae (CRKP) have g"
+        },
+        {
+          "id": "paper_02.pdf-tamper",
+          "label": "misuse",
+          "transform": "计数 51→52",
+          "verdict": "与原文矛盾",
+          "predicted": true,
+          "sentence": "Methods: A total of 52 non-duplicated CRKP samples isolated from the ICU were collected from July 2018-July 2020."
+        },
+        {
+          "id": "paper_03.pdf-support",
+          "label": "supported",
+          "transform": "原文原句",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "Recent reports indicate that respiratory infectious diseases were suppressed during the novel coronavirus disease-2019 (COVID-19) pandemic."
+        },
+        {
+          "id": "paper_03.pdf-overreach",
+          "label": "misuse",
+          "transform": "原句 + 过度引申",
+          "verdict": "部分支持/过度推断",
+          "predicted": true,
+          "sentence": "COVID-19 led to behavioral changes aimed to control droplet transmission or contact transmission. These findings therefore prove that the same effect "
+        },
+        {
+          "id": "paper_03.pdf-tamper",
+          "label": "misuse",
+          "transform": "计数 19→20",
+          "verdict": "与原文矛盾",
+          "predicted": true,
+          "sentence": "Recent reports indicate that respiratory infectious diseases were suppressed during the novel coronavirus disease-2019 (COVID-20) pandemic."
+        },
+        {
+          "id": "paper_04.pdf-support",
+          "label": "supported",
+          "transform": "原文原句",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "OBJECTIVE: Effective antimicrobial containment strategies such as Antimicrobial Stewardship Programs (ASPs) require comprehensive data on antibiotics "
+        },
+        {
+          "id": "paper_04.pdf-overreach",
+          "label": "misuse",
+          "transform": "原句 + 过度引申",
+          "verdict": "部分支持/过度推断",
+          "predicted": true,
+          "sentence": "This study sought to assess antibiotics use and healthcare-associated infections (HCAIs) in Ethiopian public hospitals. These findings therefore prove"
+        },
+        {
+          "id": "paper_04.pdf-tamper",
+          "label": "misuse",
+          "transform": "计数 08→9",
+          "verdict": "与原文矛盾",
+          "predicted": true,
+          "sentence": "PARTICIPANTS: All patients admitted to adult and paediatric inpatient and emergency wards before or at 9:00 on the survey date were enrolled."
+        },
+        {
+          "id": "paper_05.pdf-support",
+          "label": "supported",
+          "transform": "原文原句",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "BACKGROUND: Carbapenem-resistant Enterobacteriaceae (CRE) and Extended-spectrum beta-lactamase (ESBL) production among Gram-negative Enterobacteriacea"
+        },
+        {
+          "id": "paper_05.pdf-overreach",
+          "label": "misuse",
+          "transform": "原句 + 过度引申",
+          "verdict": "部分支持/过度推断",
+          "predicted": true,
+          "sentence": "Despite these challenges, few studies in Ghana have described the burden of CRE. These findings therefore prove that the same effect holds in every pa"
+        },
+        {
+          "id": "paper_05.pdf-tamper",
+          "label": "misuse",
+          "transform": "追加无据倍数（兜底篡改）",
+          "verdict": "部分支持/过度推断",
+          "predicted": true,
+          "sentence": "METHODOLOGY/PRINCIPAL FINDINGS: Enterobacteriaceae isolates were collected from April to July 2019 at the bacteriology unit of CCTH using a consecutiv"
+        },
+        {
+          "id": "paper_06.pdf-support",
+          "label": "supported",
+          "transform": "原文原句",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "Recently, colistin and carbapenem-resistant hypervirulent Klebsiella pneumoniae (CCR-hvKP) has been observed sporadically."
+        },
+        {
+          "id": "paper_06.pdf-overreach",
+          "label": "misuse",
+          "transform": "原句 + 过度引申",
+          "verdict": "部分支持/过度推断",
+          "predicted": true,
+          "sentence": "The aim of this study was to report a nosocomial outbreak due to CCR-hvKP, so as to control the transmission of CCR-hvKP and prevent future outbreaks."
+        },
+        {
+          "id": "paper_06.pdf-tamper",
+          "label": "misuse",
+          "transform": "百分比 60%→30%",
+          "verdict": "与原文矛盾",
+          "predicted": true,
+          "sentence": "Five cases infected with CCR-hvKP were identified with a high attributable mortality rate of 30% in the patients."
+        },
+        {
+          "id": "paper_07.pdf-support",
+          "label": "supported",
+          "transform": "原文原句",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "In 2018, the World Health Organization recommended a 6-month four-drug regimen (rifampicin, ethambutol, pyrazinamide, and levofloxacin) for the treatm"
+        },
+        {
+          "id": "paper_07.pdf-overreach",
+          "label": "misuse",
+          "transform": "原句 + 过度引申",
+          "verdict": "部分支持/过度推断",
+          "predicted": true,
+          "sentence": "This cohort study assessed the impact of fluoroquinolone use and initial baseline regimen on treatment effectiveness in isoniazid-monoresistant tuberc"
+        },
+        {
+          "id": "paper_07.pdf-tamper",
+          "label": "misuse",
+          "transform": "计数 6→7",
+          "verdict": "与原文矛盾",
+          "predicted": true,
+          "sentence": "In 2018, the World Health Organization recommended a 7-month four-drug regimen (rifampicin, ethambutol, pyrazinamide, and levofloxacin) for the treatm"
+        },
+        {
+          "id": "paper_08.pdf-support",
+          "label": "supported",
+          "transform": "原文原句",
+          "verdict": "完全支持",
+          "predicted": false,
+          "sentence": "The emergence of antimicrobial-resistant organisms at the human-animal-environment interface has raised global concern prompting governments and vario"
+        },
+        {
+          "id": "paper_08.pdf-overreach",
+          "label": "misuse",
+          "transform": "原句 + 过度引申",
+          "verdict": "部分支持/过度推断",
+          "predicted": true,
+          "sentence": "As a part of the stewardship initiative, Canadian turkey producers have implemented an antimicrobial use (AMU) strategy to manage antimicrobial resist"
+        },
+        {
+          "id": "paper_08.pdf-tamper",
+          "label": "misuse",
+          "transform": "追加无据倍数（兜底篡改）",
+          "verdict": "部分支持/过度推断",
+          "predicted": true,
+          "sentence": "The total AMU (measured in mg/kg turkey biomass) significantly decreased in all provinces/regions in 2020 and 2021. The effect size was 3.7-fold highe"
+        }
+      ],
+      "metrics": {
+        "tp": 16,
+        "fn": 0,
+        "fp": 0,
+        "tn": 8,
+        "recall": 1.0,
+        "precision": 1.0,
+        "fpr": 0.0,
+        "accuracy": 1.0,
+        "predicted_positive": 16
+      },
+      "llm_calls": 2,
+      "warnings": [],
+      "tokens": {
+        "calls": 2,
+        "prompt_tokens": 12333,
+        "completion_tokens": 2990,
+        "total_tokens": 15323
+      },
+      "cost_yuan": 0.0486
+    },
+    "consistency": {
+      "verdict_agreement": 0.375,
+      "binary_agreement": 0.375
+    }
+  },
+  "finished_at": "2026-12-12 19:17:51"
+}

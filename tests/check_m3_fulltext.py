@@ -203,6 +203,31 @@ check("table_id = paper_key::T1", table["table_id"] == f"{PAPER_KEY}::T1", table
 check("表格解析无 warning", not parsed["warnings"], "")
 
 # --------------------------------------------------------------------------- #
+# B2. v2.3.1：伪表格过滤 + 同页多表 caption
+# --------------------------------------------------------------------------- #
+print("\n[B2] v2.3.1：首页作者块伪表格过滤 / 同页多表 caption")
+AUTHOR_BLOCK = [["", "", "Falgenhauer", "", "", ""],
+                ["Hauri AM", "", "", ",Heinm", "üller P", ",Domann E,"],
+                ["", "Chakraborty", "", "", "", "mirzalioglu C"]]
+check("作者块（无题注 + 3 行 + 空单元格过半 + 无数字）判为伪表格",
+      ft._is_noise_table(AUTHOR_BLOCK, "") is True, str(ft._table_stats(AUTHOR_BLOCK)))
+check("作者块 stats = (18 单元格, 11 空, 0 数字)", ft._table_stats(AUTHOR_BLOCK) == (18, 11, 0), "")
+check("带题注的同形状块不被误杀", ft._is_noise_table(AUTHOR_BLOCK, "Table 1") is False, "")
+real_small = [["Group", "n", "Rate"], ["A", "12", "0.5"], ["B", "9", "0.4"]]
+check("无题注但含数字的小表保留", ft._is_noise_table(real_small, "") is False, "")
+wide = [["Group", "", "Rate"]] + [["A", "", "x"], ["B", "", "y"], ["C", "", "z"], ["D", "", "w"]]
+check("数据行 >3 的表不按噪声丢", ft._is_noise_table(wide, "") is False, str(len(wide) - 1))
+
+cap_rows = [["Table 2 Indication for surgical intervention"], ["Age", "54", "12"]]
+cap, kept = ft._caption_from_first_row(cap_rows)
+check("首行 `Table 2 …` 更新本表 caption", cap == "Table 2", cap)
+check("独立题注行（仅 1 个非空单元格）从数据行剔除", len(kept) == 1 and kept[0][0] == "Age", str(kept))
+cap2, kept2 = ft._caption_from_first_row([["Table", "3", "Baseline"], ["A", "1", "x"]])
+check("题注与列内容混排时保留该行", cap2 == "Table 3" and len(kept2) == 2, f"{cap2}/{len(kept2)}")
+cap3, kept3 = ft._caption_from_first_row([["Sample", "Precision (K)", "Averaging (s)"], ["S1", "0.1", "10"]])
+check("普通表头不产生 caption 且不丢行", cap3 == "" and len(kept3) == 2, cap3)
+
+# --------------------------------------------------------------------------- #
 # C. 远程下载与临时文件清理
 # --------------------------------------------------------------------------- #
 print("\n[C] 远程 OA PDF 下载与临时文件清理")

@@ -168,9 +168,62 @@ def _to_csv(rows: List[List[str]]) -> str:
     return buffer.getvalue()
 
 
+# --------------------------------------------------------------------------- #
+# 表格清洗（v2.3.1）：伪表格过滤 + 同页多表 caption 归属
+# --------------------------------------------------------------------------- #
+_TABLE_ROW_CAPTION = re.compile(r"^\s*(?:table|表)\s*(\d+[a-z]?)", re.I)
+_HAS_DIGIT = re.compile(r"\d")
+NOISE_MAX_DATA_ROWS = 3
+NOISE_MIN_EMPTY_RATIO = 0.5
+
+
+def _table_stats(rows: List[List[str]]) -> Tuple[int, int, int]:
+    """返回 (单元格总数, 空单元格数, 含数字单元格数)。"""
+    cells = [cell for row in rows for cell in row]
+    empty = sum(1 for cell in cells if not cell.strip())
+    numeric = sum(1 for cell in cells if _HAS_DIGIT.search(cell))
+    return len(cells), empty, numeric
+
+
+def _is_noise_table(rows: List[List[str]], caption: str) -> bool:
+    """首页作者/单位块常被 pdfplumber 误检成「表格」。
+
+    判据（四条同时成立才丢，避免误杀真表）：无 caption、数据行 ≤3、
+    空单元格占比 ≥50%、全表没有任何数字。
+    """
+    if str(caption or "").strip():
+        return False
+    total, empty, numeric = _table_stats(rows)
+    if not total or numeric:
+        return False
+    return (len(rows) - 1 <= NOISE_MAX_DATA_ROWS
+            and (empty / float(total)) >= NOISE_MIN_EMPTY_RATIO)
+
+
+def _caption_from_first_row(rows: List[List[str]]) -> Tuple[str, List[List[str]]]:
+    """首行若形如 `Table 2 Indication...`，用它当本表 caption（不再继承上一张表的 Table 1）。
+
+    该行只有一个非空单元格时说明它是独立题注行，同时从数据行里剔除，避免污染表头。
+    """
+    if not rows:
+        return "", rows
+    first = rows[0]
+    joined = " ".join(cell for cell in first if cell.strip())
+    matched = _TABLE_ROW_CAPTION.match(joined)
+    if not matched:
+        return "", rows
+    caption = f"Table {matched.group(1)}"
+    filled = sum(1 for cell in first if cell.strip())
+    return caption, (rows[1:] if filled <= 1 else rows)
+
+
 def _extract_tables(pdf_path: str, stop_page: int,
                     warnings: List[str]) -> List[Dict[str, Any]]:
-    """pdfplumber 串行扫表：只保留 ≥2 行且 ≥2 列的有效表，编号 T1、T2 …"""
+    """pdfplumber 串行扫表：只保留 ≥2 行且 ≥2 列的有效表，编号 T1、T2 …
+
+    v2.3.1：① 无 caption + ≤3 行 + 空单元格≥50% + 无数字的作者/单位块直接丢弃；
+    ② 同页多表时，首行 `Table N …` 优先于整页首个 Table 命中，避免误继承 Table 1。
+    """
     tables: List[Dict[str, Any]] = []
     try:
         import pdfplumber
@@ -194,11 +247,17 @@ def _extract_tables(pdf_path: str, stop_page: int,
                     rows = [row for row in rows if any(row)]
                     if len(rows) < 2 or max((len(r) for r in rows), default=0) < 2:
                         continue  # 碎表/单列表格对证据无用
+                    row_caption, rows = _caption_from_first_row(rows)
+                    table_caption = row_caption or caption
+                    if len(rows) < 2 or max((len(r) for r in rows), default=0) < 2:
+                        continue  # 题注行被剔除后不再成表
+                    if _is_noise_table(rows, table_caption):
+                        continue  # 首页作者/单位块伪表格
                     width = max(len(r) for r in rows)
                     rows = [r + [""] * (width - len(r)) for r in rows]
                     ref = f"T{len(tables) + 1}"
                     tables.append({"table_id": f"{{KEY}}::{ref}", "table_ref": ref,
-                                   "page_num": page_no, "caption": caption,
+                                   "page_num": page_no, "caption": table_caption,
                                    "markdown": _to_markdown(rows), "csv_text": _to_csv(rows)})
     except Exception as exc:  # noqa: BLE001 - pdfplumber 缺失/损坏时保留正文切片
         warnings.append(f"表格解析整体降级：{type(exc).__name__}: {exc}")
