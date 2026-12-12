@@ -90,6 +90,18 @@ copy .env.example .env           # 填入 LLM_API_KEY 与 OPENALEX_EMAIL（不�
 - 配好 `LITFINDER_PUBLIC_URL`（如 `https://xxx.streamlit.app`）后发码器会自动拼出 `?invite=` 免输直链，也可以每次临时填写；
 - 发码器会给出 `account_id`，把它加进 `LITFINDER_REVOKED_INVITES` 即可随时吊销；**v2.2 已签发的旧邀请码继续有效**（旧码不含 `psl` 键，按「不限单会话次数」解析）。
 
+#### 🧺 文献篮子（v2.3.4）
+
+四条检索路径（以文找文 / 主题大纲 / 精准查单篇 / 引文滚雪球 / 本地库）都能把文献「🧺 加入篮子」，攒够后回到侧边栏一次性处理：
+
+- **引文零等待**：GB/T 7714 · APA 7 · BibTeX 即时切换，另有 `.ris` / `.bib` / `.csv` 单文件下载（Zotero / EndNote / NoteExpress 可直接导入）；
+- **双轨批量下载**：
+  - 本地模式「💾 直接下载到本地文件夹」——PDF 落到你指定目录的 `pdfs/`，单篇 50MB、不限篇数；
+  - 云端模式「📦 打包下载 (.zip)」——**纯内存临时打包，绝不写服务器磁盘**，限 15 篇 / 单篇 15MB，超出部分只进清单与引文文件；
+- **严格防伪校验**：只有响应以 `%PDF-` 开头才算下载成功，期刊反爬返回的登录页一律判失败并写进 `下载清单.md`（逐篇标 ✅ / 🔒 需机构权限 / ⚠️ 失败）；
+- **⚡ 0 流量本地直下包**：几 KB 的 ZIP，内含 `references.ris` / `urls.txt` / `download_pdfs.py`（纯标准库，无需装依赖、无需 API Key），回本机连校园网 VPN 就能批量拉全文；
+- 篮子按 `paper_key`（DOI 优先）去重，**换检索词、重新生成计划或大纲都不会清空**，只有「清空篮子」或「重置会话」才清。
+
 ---
 
 ## 📂 目录结构
@@ -124,7 +136,7 @@ scripts/               辅助脚本
   ├─ sandbox_v22.py        云端环境沙盒实测（v2.2）
   ├─ check_cloud_boot.py   部署前云端冷启动自检
   └─ start-litfinder.cmd   Windows 一键启动
-tests/                 14 套回归自检（共 1433 项断言）
+tests/                 15 套回归自检（共 1490 项断言）
 ```
 
 ---
@@ -235,7 +247,7 @@ tests/                 14 套回归自检（共 1433 项断言）
 
 ## ✅ 自检
 
-14 套脚本共 **1433 项**断言，全部使用临时目录 / `:memory:` 与 Mock LLM，不污染本地库：
+15 套脚本共 **1490 项**断言，全部使用临时目录 / `:memory:` 与 Mock LLM，不污染本地库：
 
 ```bash
 .venv\Scripts\python.exe tests/check_fixes.py            # 44 项 基础回归
@@ -244,6 +256,7 @@ tests/                 14 套回归自检（共 1433 项断言）
 .venv\Scripts\python.exe tests/check_m3_fulltext.py      # 163 项 全文解析与句级溯源
 .venv\Scripts\python.exe tests/check_m4_analyzer.py      # 128 项 共识雷达与引文体检
 .venv\Scripts\python.exe tests/check_outline.py          # 121 项 大纲配文献与引文
+.venv\Scripts\python.exe tests/check_v23_basket.py       # 57 项 文献篮子 / 双轨下载 / 直下包
 .venv\Scripts\python.exe tests/check_outline_regen.py    # 37 项 单节重生成
 .venv\Scripts\python.exe tests/check_resources.py        # 55 项 资源抓取
 .venv\Scripts\python.exe tests/check_upgrade.py          # 89 项 增量回归

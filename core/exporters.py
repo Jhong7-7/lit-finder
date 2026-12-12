@@ -373,3 +373,44 @@ def build_factcheck_markdown(result: Dict[str, Any]) -> str:
                 lines.append(f"  - 建议：{item['suggestion']}")
         lines.append("")
     return "\n".join(lines).strip() + "\n"
+
+
+# --------------------------------------------------------------------------- #
+# RIS 题录（v2.3.4 文献篮子）：兼容 Zotero / EndNote / NoteExpress
+# --------------------------------------------------------------------------- #
+def _ris_line(tag: str, value: Any) -> str:
+    text = _clean(value).replace("\r", " ").replace("\n", " ")
+    return f"{tag}  - {text}" if text else ""
+
+
+def to_ris(rows: Sequence[Any]) -> str:
+    """输出标准 RIS（TY  - JOUR … ER  - ），只写已核验的真实元数据。
+
+    空字段整行省略（RIS 解析器对空标签更敏感）；行尾统一 \\r\\n，兼容老版 EndNote。
+    """
+    blocks: List[str] = []
+    for row in rows:
+        lines: List[str] = ["TY  - JOUR"]
+        title = _clean(getattr(row, "title", "")) or "Untitled"
+        lines.append(_ris_line("TI", title))
+        for author in _authors(row)[:20]:
+            lines.append(_ris_line("AU", author))
+        year = getattr(row, "year", None)
+        if year:
+            lines.append(_ris_line("PY", year))
+        lines.append(_ris_line("JO", getattr(row, "journal", "")))
+        doi = _clean(getattr(row, "doi", ""))
+        if doi:
+            lines.append(_ris_line("DO", doi))
+        abstract = _clean(getattr(row, "abstract", ""))
+        if abstract:
+            lines.append(_ris_line("AB", abstract[:1200]))
+        landing = _clean(getattr(row, "landing_url", ""))
+        if landing:
+            lines.append(_ris_line("UR", landing))
+        elif doi:
+            lines.append(_ris_line("UR", f"https://doi.org/{doi}"))
+        lines = [line for line in lines if line]
+        lines.append("ER  - ")
+        blocks.append("\r\n".join(lines))
+    return "\r\n\r\n".join(blocks) + ("\r\n" if blocks else "")

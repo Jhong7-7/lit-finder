@@ -22,7 +22,7 @@ import streamlit as st
 from dotenv import load_dotenv
 
 BASE = Path(__file__).resolve().parent
-BUILD_TAG = "v2.3.3"  # 侧边栏可见：每次改动递增，用于确认云端跑的是哪次构建
+BUILD_TAG = "v2.3.4"  # 侧边栏可见：每次改动递增，用于确认云端跑的是哪次构建
 sys.path.insert(0, str(BASE))
 if os.getenv("LITFINDER_SKIP_DOTENV") != "1":  # 置 1 可跳过 .env，用于模拟云端冷启动自检
     load_dotenv(BASE / ".env")
@@ -110,6 +110,7 @@ from core.retrievers import Diagnostics, retrieve_all  # noqa: E402
 from core import ranker as rk  # noqa: E402  模块级引用：便于单测替换 fetch/summarize
 from core import retrievers as rv  # noqa: E402
 from core import graph as citation_graph  # noqa: E402  M2 零 LLM 引文滚雪球
+from core import basket as basket_lib  # noqa: E402  v2.3.4 跨检索文献篮子 / 双轨下载
 from core.config_manager import (  # noqa: E402
     ConfigManager,
     EngineConfig,
@@ -167,6 +168,8 @@ _VERSIONED_KEYS = (
     "conflict_radar", "factcheck_result", "draft_seed", "draft_outline",
     # v1.6.1：精准查单篇
     "lookup_result", "lookup_note",
+    # v2.3.4：跨检索文献篮子（会话级选择，仅「清空篮子」/「重置会话」才清）
+    "paper_basket", "basket_zip", "basket_bundle", "basket_style",
 )
 
 
@@ -228,6 +231,56 @@ def clear_downstream_results() -> None:
         "summary_report", "summary_diag",
     ):
         st.session_state.pop(key, None)
+
+
+def basket() -> Dict[str, Dict[str, Any]]:
+    """会话篮子（dict 保序）：paper_key → 规范条目，多入口加入自动去重。"""
+    current = st.session_state.get("paper_basket")
+    if not isinstance(current, dict):
+        current = {}
+        st.session_state["paper_basket"] = current
+    return current
+
+
+def basket_add(rows: Any, *, rerun: bool = True, source: str = "") -> int:
+    """把行对象 / 字典（可单个或列表）加进篮子，返回新增篇数。"""
+    if rows is None:
+        return 0
+    if isinstance(rows, (dict,)) or not isinstance(rows, (list, tuple, set)):
+        rows = [rows]
+    added = basket_lib.merge_into_basket(basket(), list(rows))
+    if added:
+        st.session_state["basket_note"] = (f"🧺 已加入 {added} 篇"
+                                           + (f"（{source}）" if source else "")
+                                           + "，重复篇目已自动跳过")
+        if rerun:
+            st.rerun()
+    return added
+
+
+def basket_remove(paper_key: str) -> None:
+    basket().pop(str(paper_key), None)
+    st.rerun()
+
+
+def basket_fingerprint(items: List[Dict[str, Any]], mode: str) -> str:
+    """篮子内容指纹：增删条目即失效，避免重复打包/重复下载。"""
+    raw = "|".join(f"{it.get('paper_key')}@{it.get('oa_pdf_url')}" for it in items)
+    return hashlib.sha1(f"{mode}::{raw}".encode("utf-8")).hexdigest()[:12]
+
+
+def basket_summary_text(summary: Dict[str, Any]) -> str:
+    """把下载统计翻成人话（成功/需权限/失败/超出上限）。"""
+    parts = [f"✅ 已下载 {int(summary.get('downloaded') or 0)} 篇"]
+    if summary.get("no_oa"):
+        parts.append(f"🔒 {int(summary['no_oa'])} 篇无 OA 全文（需机构权限）")
+    if summary.get("failed"):
+        parts.append(f"⚠️ {int(summary['failed'])} 篇失败/超时")
+    if summary.get("skipped"):
+        parts.append(f"⏭️ {int(summary['skipped'])} 篇超出单批上限未尝试")
+    size_mb = float(summary.get("bytes") or 0) / (1024 * 1024)
+    parts.append(f"共 {size_mb:.1f} MB")
+    return " ｜ ".join(parts)
 
 
 def parse_keywords(text: str) -> List[str]:
@@ -685,12 +738,12 @@ def render_diagnosis(diag: Optional[Dict[str, Any]], expand: bool = False) -> No
 # --------------------------------------------------------------------------- #
 # session_state：所有状态集中初始化，避免 widget / 状态冲突
 # --------------------------------------------------------------------------- #
-def render_snowball_papers(papers: List[Any], empty_tip: str) -> None:
+def render_snowball_papers(papers: List[Any], empty_tip: str, scope: str = "snow") -> None:
     """滚雪球子标签页内的逐篇展示：角色标签 / 关联强度 / 年份 / 被引 / 真实链接。"""
     if not papers:
         st.caption(empty_tip)
         return
-    for paper in papers:
+    for idx, paper in enumerate(papers, 1):
         year = getattr(paper, "year", None) or "年份未标注"
         cited = int(getattr(paper, "cited_by_count", 0) or 0)
         role = str(getattr(paper, "graph_role", "") or "")
@@ -712,6 +765,9 @@ def render_snowball_papers(papers: List[Any], empty_tip: str) -> None:
             links.append(f"🔗 [DOI 跳转]({landing})")
         if links:
             st.markdown("　".join(links))
+        _snow_key = f"bk_add_snow_{scope}_{idx}"
+        if st.button("🧺 加入篮子", key=_snow_key):
+            basket_add(paper, source="引文滚雪球")
         st.markdown("")
 
 
@@ -765,10 +821,12 @@ def render_snowball_block(rows: List[Any], selected_ids: Optional[set], key_pref
     tab_back, tab_fwd = st.tabs(["🏛️ 共被引经典（后向参考）", "🚀 最新前沿（前向施引）"])
     with tab_back:
         render_snowball_papers(result.backward_papers,
-                               "没有挖到共被引文献：种子可能缺少 references 或全被过滤。")
+                               "没有挖到共被引文献：种子可能缺少 references 或全被过滤。",
+                               scope=f"back_{key_prefix}")
     with tab_fwd:
         render_snowball_papers(result.forward_papers,
-                               "没有挖到近年前沿文献：可放宽 recent_years 或改用有 DOI 的种子。")
+                               "没有挖到近年前沿文献：可放宽 recent_years 或改用有 DOI 的种子。",
+                               scope=f"fwd_{key_prefix}")
     mined = list(result.backward_papers) + list(result.forward_papers)
     if mined:
         st.markdown("**滚雪球文献标准引文（可直接复制）**")
@@ -1319,6 +1377,9 @@ def render_lookup_tab() -> None:
                 with btn4:
                     st.caption("**APA 7**")
                     st.code(apa_entry(row_cls, num), language=None)
+                if st.button("🧺 加入篮子", key=f"lk_basket_{num}_{abs(hash(title)) % 99999}",
+                             help="攒进左侧篮子，最后一并导出引文或打包全文"):
+                    basket_add(row_cls, source="精准直查")
 
 
 def init_state() -> None:
@@ -1370,6 +1431,8 @@ def init_state() -> None:
         "pdf_uploads": {},
         "conflict_radar": None,
         "factcheck_result": None,
+        "paper_basket": {},
+        "basket_style": "gbt7714",
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -1880,6 +1943,119 @@ with st.sidebar:
     term_popover("embedding", "❓ 语义 Embedding")
 
     st.markdown("---")
+    # ---- v2.3.4：🧺 文献篮子（跨检索批处理；置于本地库之上） ---- #
+    _bk_now = basket()
+    _bk_items = list(_bk_now.values())
+    with st.expander(f"🧺 文献篮子（{len(_bk_items)} 篇）", expanded=bool(_bk_items)):
+        _bk_note = st.session_state.pop("basket_note", "")
+        if _bk_note:
+            st.caption(str(_bk_note))
+        if not _bk_items:
+            st.caption("还没有文献。在任意结果区点「🧺 加入篮子」攒起来，"
+                       "这里可一次性导出引文、打包 OA 全文或生成 0 流量直下包。")
+        else:
+            for _bi, _bitem in enumerate(_bk_items, 1):
+                _bcol1, _bcol2 = st.columns([8, 1])
+                _bflag = "🟢OA" if _bitem.get("oa_pdf_url") else (
+                    "🔒DOI" if _bitem.get("doi") else "—")
+                _btitle = str(_bitem.get("title") or "题名不详")
+                if len(_btitle) > 34:
+                    _btitle = _btitle[:34] + "…"
+                _bcol1.markdown(f"{_bi}. `{_bitem.get('year') or '—'}` {_btitle}　{_bflag}")
+                if _bcol2.button("×", key=f"bk_rm_{_bi}_{_bitem.get('paper_key')}",
+                                 help="从篮子移出这一篇"):
+                    basket_remove(str(_bitem.get("paper_key") or ""))
+            if st.button("🗑 清空篮子", key="btn_basket_clear", width="stretch"):
+                st.session_state["paper_basket"] = {}
+                st.session_state.pop("basket_zip", None)
+                st.session_state.pop("basket_bundle", None)
+                st.rerun()
+
+            _bk_style = st.radio(
+                "批量引文格式",
+                ["gbt7714", "apa", "bibtex"],
+                format_func=lambda k: {"gbt7714": "GB/T 7714", "apa": "APA 7",
+                                       "bibtex": "BibTeX"}.get(k, k),
+                horizontal=True, key="basket_style",
+            )
+            if _bk_style == "apa":
+                _bk_text = basket_lib.build_apa_text(_bk_items)
+            elif _bk_style == "bibtex":
+                _bk_text = basket_lib.build_bibtex_text(_bk_items)
+            else:
+                _bk_text = basket_lib.build_gbt7714_text(_bk_items)
+            st.code(_bk_text, language="text")
+            _bd1, _bd2, _bd3 = st.columns(3)
+            with _bd1:
+                st.download_button("⬇️ .ris", data=basket_lib.build_ris_text(_bk_items).encode("utf-8"),
+                                   file_name="basket.ris", mime="application/x-research-info-systems",
+                                   key="bk_dl_ris")
+            with _bd2:
+                st.download_button("⬇️ .bib", data=basket_lib.build_bibtex_text(_bk_items).encode("utf-8"),
+                                   file_name="basket.bib", mime="application/x-bibtex", key="bk_dl_bib")
+            with _bd3:
+                st.download_button("⬇️ .csv",
+                                   data=("\ufeff" + basket_lib.build_metadata_csv(_bk_items)).encode("utf-8"),
+                                   file_name="basket.csv", mime="text/csv", key="bk_dl_csv")
+            st.caption("引文与题录均由代码按真实元数据拼装，模型未参与；链接取自检索层原字段。")
+
+            _bk_fp = basket_fingerprint(_bk_items, "pdf")
+            _do_dir, _bk_dir = False, ""
+            if CLOUD_MODE:
+                st.caption("☁️ 云端模式：纯内存临时打包，不写入服务器磁盘。")
+                _bz1, _bz2 = st.columns(2)
+                with _bz1:
+                    _do_zip = st.button("📦 打包下载 OA 全文与引文 (.zip)", key="btn_basket_zip",
+                                        type="primary", width="stretch",
+                                        help="限 15 篇 / 单篇 15MB；超出部分只进清单与引文文件。")
+                with _bz2:
+                    _do_bundle = st.button("⚡ 导出 0 流量本地直下包 (.zip)", key="btn_basket_bundle",
+                                           width="stretch",
+                                           help="含 .ris / .bib / urls.txt 与 download_pdfs.py，"
+                                                "回本机（连校园网 VPN）自己下，几 KB。")
+            else:
+                _dir_default = str(BASE / "downloads" / "basket")
+                _bk_dir = st.text_input("保存目录（PDF 落在其 pdfs/ 子目录）",
+                                        value=_dir_default, key="basket_dir")
+                _do_dir = st.button("💾 直接下载到本地文件夹", key="btn_basket_dir",
+                                    type="primary", width="stretch",
+                                    help="单篇上限 50MB、不限篇数；失败/需权限的篇目只进下载清单。")
+                _do_zip = st.button("📦 另外打包一份 ZIP（便于分享）", key="btn_basket_zip",
+                                    width="stretch")
+                _do_bundle = st.button("⚡ 导出 0 流量本地直下包 (.zip)", key="btn_basket_bundle",
+                                       width="stretch")
+            if _do_zip:
+                with st.spinner("并发抓取 OA 全文（严格 %PDF- 校验）…"):
+                    _zbytes, _zsum = basket_lib.build_basket_zip(_bk_items, cloud=CLOUD_MODE)
+                st.session_state["basket_zip"] = {"fp": _bk_fp, "bytes": _zbytes, "summary": _zsum}
+            if _do_bundle:
+                st.session_state["basket_bundle"] = {
+                    "fp": _bk_fp, "bytes": basket_lib.build_local_downloader_bundle(_bk_items)}
+            if not CLOUD_MODE and _do_dir:
+                with st.spinner("并发抓取 OA 全文并写入本地目录（严格 %PDF- 校验）…"):
+                    try:
+                        _dsum = basket_lib.download_basket_to_dir(_bk_items, _bk_dir)
+                    except Exception as exc:  # noqa: BLE001 - UI 兜底
+                        st.error(f"写入失败：{type(exc).__name__}: {exc}")
+                    else:
+                        st.success(f"已落盘 {len(_dsum.get('written') or [])} 篇 → {_dsum.get('pdf_dir')}")
+                        st.caption(basket_summary_text(_dsum))
+
+            _zc = st.session_state.get("basket_zip") or {}
+            if _zc and _zc.get("fp") == _bk_fp:
+                st.download_button("⬇️ 保存全文 ZIP", data=_zc["bytes"],
+                                   file_name="lit_finder_basket.zip", mime="application/zip",
+                                   key="bk_dl_zip", width="stretch")
+                st.caption(basket_summary_text(_zc.get("summary") or {}))
+            elif _zc:
+                st.caption("篮子已变化，旧的打包结果已失效（重新点打包即可）。")
+            _bc = st.session_state.get("basket_bundle") or {}
+            if _bc and _bc.get("fp") == _bk_fp:
+                st.download_button("⬇️ 保存 0 流量直下包", data=_bc["bytes"],
+                                   file_name="lit_finder_local_bundle.zip", mime="application/zip",
+                                   key="bk_dl_bundle", width="stretch")
+
+    st.markdown("---")
     with st.expander("📚 本地文献库（SQLite）", expanded=False):
         if CLOUD_MODE:
             st.caption("🔒 当前为独立临时会话库，仅自己可见，刷新或超时后自动销毁。")
@@ -1925,6 +2101,25 @@ with st.sidebar:
                     title = str(item.get("title") or "")[:70]
                     st.markdown(f"- [{title}]({link})" if link else f"- {title}")
                     st.caption(meta or item.get("snippet") or "")
+                    if st.button("➕ 进篮子", key=f"bk_lib_{abs(hash(str(item.get('paper_key') or title))) % 99999}"):
+                        basket_add(item, source="本地库")
+
+            if st.button("⭐ 载入历史 👍 收藏进篮子", key="btn_basket_from_liked",
+                         width="stretch",
+                         help="把本地库里所有标记过 👍 的文献一次性加进篮子"):
+                _liked = []
+                try:
+                    _fb = storage.get_all_feedback() or {}
+                    _liked_keys = [k for k, v in _fb.items() if int(v) == 1]
+                    if _liked_keys:
+                        _paper_map = storage.get_papers(_liked_keys) or {}
+                        _liked = list(_paper_map.values())
+                except Exception as exc:  # noqa: BLE001 - 读库失败只提示，不影响其它功能
+                    st.caption(f"读取收藏失败：{type(exc).__name__}")
+                if not _liked:
+                    st.caption("本地库暂无 👍 收藏（在结果表里点赞后会自动入库）。")
+                else:
+                    basket_add(_liked, source="历史收藏")
 
             if st.button("清理缓存（LLM + 向量）", key="btn_clear_cache"):
                 try:
@@ -2642,6 +2837,9 @@ if (
                         mime="application/x-bibtex",
                     )
                 st.caption(f"已选 {len(export_rows)} 篇")
+                if st.button(f"🧺 将勾选的 {len(export_rows)} 篇加入左侧篮子",
+                             key="btn_basket_from_seed", width="stretch"):
+                    basket_add(export_rows, source="以文找文")
 
             # ---- 标准引文一键复制（两种模式通用）------------------------- #
             if export_rows:
@@ -3017,6 +3215,9 @@ with tab_topic:  # v2.0：大纲区块收进「按主题/大纲找文献」标�
                 if not mine:
                     st.caption("本节暂未配到文献，可调高每节目标数或换一组英文检索词后重跑。")
                     continue
+                if st.button(f"🧺 本节 {len(mine)} 篇全部加入篮子",
+                             key=f"bk_add_sec_{section.section_id}", width="stretch"):
+                    basket_add(mine, source=f"大纲 {section.section_id}")
                 if outline_view.endswith("手机卡片"):
                     render_paper_cards(mine, list(columns), f"card_out_{section.section_id}",
                                        selectable=False)
@@ -3044,6 +3245,9 @@ with tab_topic:  # v2.0：大纲区块收进「按主题/大纲找文献」标�
                         links.append(f"🔗 [DOI 跳转]({landing})")
                     if links:
                         st.markdown("　".join(links))
+                    if st.button("🧺 加入篮子",
+                                 key=f"bk_add_out_{section.section_id}_{row.internal_id}"):
+                        basket_add(row, source="大纲")
                     st.markdown("")
 
         if outline_rows:
