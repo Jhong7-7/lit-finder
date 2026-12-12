@@ -8,6 +8,14 @@
 ③ 校验码 / 过期时间 / 白名单比对一律 hmac.compare_digest + 恒定时间，异常一律判失败；
 ④ 每日配额按 (account_id, YYYY-MM-DD) 进程级计数 + threading.Lock，结算点只在
    「真正发起外部 LLM 请求」处（缓存命中 / 0-LLM 直查不扣次）。
+
+v2.3.1 追加（站长发码器）：
+⑤ 签发口径唯一：命令行 scripts/gen_invite.py 与网页端「站长发码器」都只调
+   generate_invite_token()，不可能出现两套签名/字段规则；
+⑥ 可选单会话防刷 per_session_limit（payload 键 psl，缺省 0 = 不限制）：
+   payload 里没有 psl 的旧邀请码一律按 0 解析，行为与 v2.2 完全一致（向后兼容）；
+   计数键为 (account_id, session_id)，与每日共享额度分开计，两条线都不影响
+   「缓存命中 / 0-LLM 直查不扣次」的既有结算点。
 """
 from __future__ import annotations
 
@@ -27,6 +35,100 @@ TOKEN_PREFIX = "LF1"
 DEFAULT_DAILY_LIMIT = 30
 DEFAULT_VALID_DAYS = 30
 _SIG_BYTES = 9  # 9 字节 → base64url 12 字符（短码，兼顾可读与抗暴力）
+
+
+# --------------------------------------------------------------------------- #
+# v2.3.1：站长发码器的场景预设与分享文案（纯数据 + 纯函数，便于单测）
+# --------------------------------------------------------------------------- #
+INVITE_PRESETS: Dict[str, Dict[str, Any]] = {
+    "teacher": {
+        "name": "👨‍🏫 老师",
+        "label": "老师专属",
+        "days": 30,
+        "daily_limit": 30,
+        "per_session_limit": 0,
+        "bypass_queue": True,
+    },
+    "interviewer": {
+        "name": "💼 面试官",
+        "label": "面试官体验",
+        "days": 14,
+        "daily_limit": 20,
+        "per_session_limit": 0,
+        "bypass_queue": True,
+    },
+    "classmate": {
+        "name": "🎓 同学",
+        "label": "同学试用",
+        "days": 7,
+        "daily_limit": 15,
+        "per_session_limit": 0,
+        "bypass_queue": False,
+    },
+    "moments": {
+        "name": "🌐 朋友圈体验",
+        "label": "朋友圈体验",
+        "days": 3,
+        "daily_limit": 50,       # 全池每日总熔断（同一链接的所有访问者共用一个 account_id）
+        "per_session_limit": 5,  # 单会话防刷（每个浏览器会话各自计数）
+        "bypass_queue": False,   # 遵守云端 15 人限流
+    },
+}
+PRESET_KEYS = tuple(INVITE_PRESETS.keys())
+
+
+def build_share_message(preset_key: str, label: str, days: int, daily_limit: int,
+                        per_session_limit: int, url_or_code: str) -> str:
+    """按场景生成可直接粘贴的分享文案（只含链接/邀请码，绝不含任何密钥或口令）。"""
+    text = str(url_or_code or "").strip()
+    days_i, daily_i, psl_i = int(days or 0), int(daily_limit or 0), int(per_session_limit or 0)
+    if preset_key == "moments":
+        return (
+            "最近做了个医学文献检索与循证核验小工具 lit-finder，支持多库去重、双栏 PDF 抽三线表、"
+            "中英对照翻译和引文防幻觉体检。\n"
+            f"开了个 {days_i} 天限免体验入口（每人可免 Key 体验 {psl_i} 次 AI 功能，"
+            f"0-LLM 精准查单篇不限次），欢迎点开试试、提提建议：\n{text}"
+        )
+    if preset_key == "teacher":
+        return (
+            f"老师您好，这是我做的医学文献检索与核验工具 lit-finder 的专属免密体验链接"
+            f"（{days_i} 天有效，每日 {daily_i} 次，已开免排队通道），点开即可直接使用：\n{text}"
+        )
+    if preset_key == "interviewer":
+        return (
+            "您好，这是个人项目 lit-finder（医学文献检索与循证核验工作台）的专属免 Key 体验链接"
+            f"（{days_i} 天有效，已开免排队通道），欢迎直接体验：\n{text}"
+        )
+    return (
+        f"分享一个我做的医学文献检索小工具 lit-finder，点这个专属链接免输 Key 就能用"
+        f"（{days_i} 天有效，每日 {daily_i} 次，命中缓存不扣次）：\n{text}"
+    )
+
+
+def public_base_url() -> str:
+    """站点公开地址：读 LITFINDER_PUBLIC_URL（Secrets / 环境变量），非法或缺失返回 ""。"""
+    from core.cloud_guard import get_secret
+
+    return _normalize_base_url(get_secret("LITFINDER_PUBLIC_URL"))
+
+
+def _normalize_base_url(base_url: Any) -> str:
+    """把站点地址归一成 https://host[/path]（去空格、去末尾斜杠、缺协议补 https）。"""
+    text = str(base_url or "").strip().rstrip("/")
+    if not text:
+        return ""
+    if "://" not in text:
+        text = "https://" + text
+    return text
+
+
+def build_invite_link(token: str, base_url: Any = "") -> str:
+    """拼免输直通链接：优先入参，其次 LITFINDER_PUBLIC_URL；都没有则返回 ""。"""
+    base = _normalize_base_url(base_url) or public_base_url()
+    code = str(token or "").strip()
+    if not base or not code:
+        return ""
+    return f"{base}/?invite={code}"
 
 
 # --------------------------------------------------------------------------- #
@@ -128,6 +230,7 @@ class VipAccount:
     bypass_queue: bool = True
     expires_at: int = 0
     source: str = "token"  # token | whitelist
+    per_session_limit: int = 0  # v2.3.1：单会话防刷上限，0 = 不限制（旧码即此值）
     extra: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -135,6 +238,7 @@ class VipAccount:
             "account_id": self.account_id, "label": self.label,
             "daily_limit": int(self.daily_limit), "bypass_queue": bool(self.bypass_queue),
             "expires_at": int(self.expires_at), "source": self.source,
+            "per_session_limit": int(self.per_session_limit),
         }
 
 
@@ -147,8 +251,13 @@ def _revoked_ids() -> set:
 
 def issue_invite(label: str, days: int = DEFAULT_VALID_DAYS, daily_limit: int = DEFAULT_DAILY_LIMIT,
                  bypass_queue: bool = True, account_id: Optional[str] = None,
-                 now: Optional[float] = None, secret: Optional[bytes] = None) -> str:
-    """签发邀请码：LF1.<base64url_payload>.<short_hmac_sig>。密钥缺失时抛 RuntimeError。"""
+                 now: Optional[float] = None, secret: Optional[bytes] = None,
+                 per_session_limit: int = 0) -> str:
+    """签发邀请码：LF1.<base64url_payload>.<short_hmac_sig>。密钥缺失时抛 RuntimeError。
+
+    per_session_limit > 0 时 payload 追加 "psl" 键；为 0 时不写该键，签出的字节与
+    v2.2 完全一致（旧码新码同一套解析规则，任何一端升级都不影响已发出去的码）。
+    """
     key = invite_secret() if secret is None else secret
     if not key:
         raise RuntimeError("未配置 LITFINDER_INVITE_SECRET 且无 OWNER_PASSCODE，无法签发邀请码")
@@ -162,8 +271,76 @@ def issue_invite(label: str, days: int = DEFAULT_VALID_DAYS, daily_limit: int = 
         "e": now_ts + days * 86400,
         "i": now_ts,
     }
+    psl = max(0, int(per_session_limit or 0))
+    if psl:  # 只在需要时写键：没有任何旧码会因为多一个键而改变验签结果
+        payload["psl"] = psl
     body = _b64e(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     return f"{TOKEN_PREFIX}.{body}.{_sign(body, key)}"
+
+
+@dataclass
+class IssuedInvite:
+    """一次签发的完整结果（供命令行 / 网页发码器共用，绝不含密钥）。"""
+
+    token: str
+    account: VipAccount
+    label: str
+    days: int
+    daily_limit: int
+    per_session_limit: int
+    bypass_queue: bool
+    preset_key: str = "custom"
+    link: str = ""
+    share_text: str = ""
+    account_id: str = ""
+    fingerprint: str = ""
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {
+            "token": self.token, "account_id": self.account_id, "label": self.label,
+            "days": self.days, "daily_limit": self.daily_limit,
+            "per_session_limit": self.per_session_limit, "bypass_queue": self.bypass_queue,
+            "preset_key": self.preset_key, "link": self.link,
+            "expires_at": self.account.expires_at,
+        }
+
+
+def generate_invite_token(label: str, days: Optional[int] = None,
+                          daily_limit: Optional[int] = None,
+                          per_session_limit: Optional[int] = None,
+                          bypass_queue: Optional[bool] = None,
+                          account_id: Optional[str] = None, base_url: str = "",
+                          preset_key: str = "custom", now: Optional[float] = None,
+                          secret: Optional[bytes] = None) -> IssuedInvite:
+    """统一签发入口：命令行与网页发码器都走这里，签名/字段/文案口径只此一份。
+
+    参数为 None 时取 preset_key 对应预设值，再回落到全局默认；显式传值优先
+    （发码器里用户改过的数字就是显式值）。自动自检，签不出来能验回就抛 RuntimeError。
+    """
+    preset = INVITE_PRESETS.get(str(preset_key or ""), {})
+    label_final = str(label or preset.get("label") or "特邀用户")[:40]
+    days_i = max(1, int(days if days is not None else preset.get("days") or DEFAULT_VALID_DAYS))
+    daily_i = max(1, int(daily_limit if daily_limit is not None
+                         else preset.get("daily_limit") or DEFAULT_DAILY_LIMIT))
+    psl_i = max(0, int(per_session_limit if per_session_limit is not None
+                       else preset.get("per_session_limit") or 0))
+    bypass = bool(bypass_queue if bypass_queue is not None
+                  else preset.get("bypass_queue", True))
+
+    token = issue_invite(label_final, days=days_i, daily_limit=daily_i,
+                         bypass_queue=bypass, account_id=account_id, now=now, secret=secret,
+                         per_session_limit=psl_i)
+    account = verify_vip_access(token, now=now, whitelist=[], secret=secret)
+    if account is None:  # 自检：密钥 / 时钟异常时宁可报错，也不把废码发出去
+        raise RuntimeError("自检失败：刚签发的邀请码无法通过验签，请检查签名密钥与系统时间")
+    link = build_invite_link(token, base_url)
+    share = build_share_message(preset_key, label_final, days_i, daily_i, psl_i, link or token)
+    return IssuedInvite(
+        token=token, account=account, label=label_final, days=days_i, daily_limit=daily_i,
+        per_session_limit=psl_i, bypass_queue=bypass, preset_key=str(preset_key or "custom"),
+        link=link, share_text=share, account_id=account.account_id,
+        fingerprint=hashlib.sha256(token.encode("utf-8")).hexdigest()[:16],
+    )
 
 
 def parse_invite(token: str, *, now: Optional[float] = None,
@@ -206,6 +383,8 @@ def _payload_to_account(payload: Dict[str, Any], source: str) -> VipAccount:
         bypass_queue=bool(payload.get("q", payload.get("bypass_queue", True))),
         expires_at=int(_to_epoch(payload.get("e") or payload.get("expires")) or 0),
         source=source,
+        # v2.3.1：旧码没有 psl 键 → 0（不限制），与 v2.2 行为完全一致
+        per_session_limit=max(0, int(payload.get("psl") or 0)),
     )
 
 
@@ -268,8 +447,12 @@ def _match_whitelist(code: str, entries: Iterable[Dict[str, Any]], now_ts: int) 
 
 
 def verify_vip_access(code: Any, *, now: Optional[float] = None,
-                      whitelist: Optional[Sequence[Dict[str, Any]]] = None) -> Optional[VipAccount]:
-    """双来源校验邀请码：A 白名单（Secrets / JSON）先试，B HMAC 短码。全部失败返回 None。"""
+                      whitelist: Optional[Sequence[Dict[str, Any]]] = None,
+                      secret: Optional[bytes] = None) -> Optional[VipAccount]:
+    """双来源校验邀请码：A 白名单（Secrets / JSON）先试，B HMAC 短码。全部失败返回 None。
+
+    secret 仅给单测 / 签发自检注入用；正常调用走 invite_secret()，绝不从前端传入。
+    """
     text = str(code or "").strip()
     if not text:
         return None
@@ -294,10 +477,11 @@ def verify_vip_access(code: Any, *, now: Optional[float] = None,
             bypass_queue=bool(hit.get("bypass_queue", True)),
             expires_at=int(exp or 0),
             source="whitelist",
+            per_session_limit=max(0, int(hit.get("per_session_limit") or 0)),
         )
 
     # ---- 来源 B：HMAC 短码 ---- #
-    payload, _reason = parse_invite(text, now=now_ts)
+    payload, _reason = parse_invite(text, now=now_ts, secret=secret)
     if not payload:
         return None
     if str(payload.get("a") or "") in revoked:
@@ -306,13 +490,14 @@ def verify_vip_access(code: Any, *, now: Optional[float] = None,
 
 
 # --------------------------------------------------------------------------- #
-# 每日 LLM 调用配额（进程级单例 + Lock）
+# LLM 调用配额（进程级单例 + Lock）：每日共享额度 + v2.3.1 单会话防刷
 # --------------------------------------------------------------------------- #
 class QuotaExceeded(RuntimeError):
-    """当日特邀额度用尽：上层捕获后展示温和提示即可。"""
+    """额度用尽（今日共享额度 / 本次会话体验额度）：上层捕获后展示温和提示即可。"""
 
 
-_COUNTS: Dict[str, Dict[str, int]] = {}
+_COUNTS: Dict[str, Dict[str, int]] = {}          # day -> {account_id: 已用}
+_SESSION_COUNTS: Dict[str, Dict[str, int]] = {}  # day -> {account_id\x1fsession_id: 已用}
 _COUNTS_LOCK = threading.Lock()
 
 
@@ -321,29 +506,96 @@ def today_key(now: Optional[float] = None) -> str:
     return time.strftime("%Y-%m-%d", time.localtime(ts))
 
 
+def _session_bucket_key(account_id: str, session_id: str) -> str:
+    """(account_id, session_id) 复合键：同一账号的不同浏览器会话各算一份。"""
+    return f"{account_id}\x1f{session_id}"
+
+
+def _purge_stale_days_locked(day: str) -> None:
+    for stale in [k for k in _COUNTS if k != day]:
+        _COUNTS.pop(stale, None)
+    for stale in [k for k in _SESSION_COUNTS if k != day]:
+        _SESSION_COUNTS.pop(stale, None)
+
+
 def quota_status(account_id: str, daily_limit: int, *, now: Optional[float] = None) -> Dict[str, int]:
     """(已用, 上限, 剩余)；跨日自动归零，不保留历史日期键。"""
     day = today_key(now)
     with _COUNTS_LOCK:
-        for stale in [k for k in _COUNTS if k != day]:
-            _COUNTS.pop(stale, None)
+        _purge_stale_days_locked(day)
         used = int((_COUNTS.get(day) or {}).get(str(account_id), 0))
     limit = max(1, int(daily_limit))
     return {"used": used, "limit": limit, "remaining": max(0, limit - used)}
 
 
-def claim_llm_call(account_id: str, daily_limit: int, *, now: Optional[float] = None) -> Tuple[bool, Dict[str, int]]:
-    """结算一次真实外呼：返回 (是否放行, 最新状态)。超限时不递增（不虚增用量）。"""
-    status = quota_status(account_id, daily_limit, now=now)
-    if status["remaining"] <= 0:
-        return False, status
+def session_quota_status(account_id: str, per_session_limit: int, session_id: str,
+                         *, now: Optional[float] = None) -> Dict[str, int]:
+    """单会话已用/上限/剩余；per_session_limit=0 或 session_id 为空时返回 enforced=False。"""
+    psl = max(0, int(per_session_limit or 0))
+    sid = str(session_id or "").strip()
+    enforced = bool(psl) and bool(sid)
+    used = 0
+    if enforced:
+        day = today_key(now)
+        with _COUNTS_LOCK:
+            _purge_stale_days_locked(day)
+            used = int((_SESSION_COUNTS.get(day) or {}).get(
+                _session_bucket_key(str(account_id), sid), 0))
+    remaining = max(0, psl - used) if enforced else 0
+    # used/limit/remaining 与 session_* 同义并列：quota_message 两种取法都能读到
+    return {"used": used, "limit": psl, "remaining": remaining,
+            "session_used": used, "session_limit": psl, "session_remaining": remaining,
+            "enforced": 1 if enforced else 0}
+
+
+def claim_llm_call_detailed(account_id: str, daily_limit: int, *, session_id: str = "",
+                            per_session_limit: int = 0,
+                            now: Optional[float] = None) -> Tuple[bool, Dict[str, int], str]:
+    """结算一次真实外呼：返回 (是否放行, 最新状态, 触发原因)。
+
+    原因取值："daily"（今日共享额度已满）/ "session"（本次会话体验额度用完）/ ""（放行）。
+    检查与自增在同一把锁内完成，多线程也不会超发；超限时不递增（不虚增用量）。
+    """
     day = today_key(now)
+    limit = max(1, int(daily_limit))
+    psl = max(0, int(per_session_limit or 0))
+    sid = str(session_id or "").strip()
+    enforce_session = bool(psl) and bool(sid)
     with _COUNTS_LOCK:
-        bucket = _COUNTS.setdefault(day, {})
-        bucket[str(account_id)] = int(bucket.get(str(account_id), 0)) + 1
-        used = bucket[str(account_id)]
-    limit = status["limit"]
-    return True, {"used": used, "limit": limit, "remaining": max(0, limit - used)}
+        _purge_stale_days_locked(day)
+        daily_bucket = _COUNTS.setdefault(day, {})
+        used = int(daily_bucket.get(str(account_id), 0))
+        sess_bucket = _SESSION_COUNTS.setdefault(day, {})
+        skey = _session_bucket_key(str(account_id), sid) if enforce_session else ""
+        sess_used = int(sess_bucket.get(skey, 0)) if skey else 0
+        status = {
+            "used": used, "limit": limit, "remaining": max(0, limit - used),
+            "session_used": sess_used, "session_limit": psl if enforce_session else 0,
+            "session_remaining": max(0, psl - sess_used) if enforce_session else 0,
+        }
+        if used >= limit:  # 共享额度是硬熔断：池见底时对所有人一律拦下
+            return False, status, "daily"
+        if enforce_session and sess_used >= psl:
+            return False, status, "session"
+        used += 1
+        daily_bucket[str(account_id)] = used
+        if skey:
+            sess_used += 1
+            sess_bucket[skey] = sess_used
+        status.update({
+            "used": used, "remaining": max(0, limit - used),
+            "session_used": sess_used,
+            "session_remaining": max(0, psl - sess_used) if enforce_session else 0,
+        })
+    return True, status, ""
+
+
+def claim_llm_call(account_id: str, daily_limit: int,
+                   *, now: Optional[float] = None) -> Tuple[bool, Dict[str, int]]:
+    """v2.2 兼容签名：只结算每日共享额度，返回 (是否放行, 最新状态)。"""
+    allowed, status, _reason = claim_llm_call_detailed(account_id, daily_limit, now=now)
+    return allowed, {"used": status["used"], "limit": status["limit"],
+                     "remaining": status["remaining"]}
 
 
 def reset_quota(account_id: Optional[str] = None) -> None:
@@ -351,34 +603,53 @@ def reset_quota(account_id: Optional[str] = None) -> None:
     with _COUNTS_LOCK:
         if account_id is None:
             _COUNTS.clear()
+            _SESSION_COUNTS.clear()
         else:
-            for bucket in _COUNTS.values():
+            for bucket in list(_COUNTS.values()) + list(_SESSION_COUNTS.values()):
                 bucket.pop(str(account_id), None)
+            for day_bucket in _SESSION_COUNTS.values():
+                for key in [k for k in day_bucket if k.startswith(f"{account_id}\x1f")]:
+                    day_bucket.pop(key, None)
 
 
-def quota_message(account: VipAccount, status: Dict[str, int]) -> str:
-    """超限时的人话提示。"""
+def quota_message(account: VipAccount, status: Dict[str, int], reason: str = "daily") -> str:
+    """超限时的人话提示：区分「今日共享额度已满」与「本次体验额度用完」。"""
+    if reason == "session":
+        used = int(status.get("session_used", 0) or 0)
+        limit = int(status.get("session_limit", 0) or getattr(account, "per_session_limit", 0) or 0)
+        return (f"您本次体验额度已用完（本会话 {used}/{limit} 次 AI 调用）。"
+                "0-LLM 精准直查（查单篇不限次）、引文滚雪球、本地库检索仍可免费使用；"
+                "如需继续用 AI 功能，可在左侧「🧩 访客自备 API Key」填入自己的 Key。")
+    if int(getattr(account, "per_session_limit", 0) or 0) > 0:
+        return (f"今日共享体验额度已满（{status['used']}/{status['limit']} 次，所有体验者共用这一池）。"
+                "明日 0 点自动恢复；0-LLM 精准直查与引文滚雪球不受影响，"
+                "也可在左侧「🧩 访客自备 API Key」填入自己的 Key 继续使用 AI 功能。")
     return (f"今日特邀额度已用完（{status['used']}/{status['limit']} 次模型调用）。"
             "明日 0 点自动恢复；如需继续，可在左侧「🧩 访客自备 API Key」填入自己的 Key，"
             "或使用无需模型的 0-LLM 功能（精准查单篇 / 引文滚雪球 / 本地库检索）。")
 
 
 class QuotaLLM:
-    """把 LLM 客户端包一层：只在真正外呼时结算 1 次每日配额。
+    """把 LLM 客户端包一层：只在真正外呼时结算 1 次配额（每日共享 + 单会话可选）。
 
     缓存命中 / 0-LLM 直查 / MockLLMClient 都不会经过 _structured，天然 0 扣次；
     其余所有功能都经由同一个 _structured，因此扣点唯一、不会重复计数。
     """
 
-    def __init__(self, inner: Any, account: VipAccount) -> None:
+    def __init__(self, inner: Any, account: VipAccount, session_id: str = "") -> None:
         self._inner = inner
         self._account = account
+        self._session_id = str(session_id or "")
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
     async def _structured(self, *args: Any, **kwargs: Any) -> Any:
-        allowed, status = claim_llm_call(self._account.account_id, self._account.daily_limit)
+        allowed, status, reason = claim_llm_call_detailed(
+            self._account.account_id, self._account.daily_limit,
+            session_id=self._session_id,
+            per_session_limit=getattr(self._account, "per_session_limit", 0) or 0,
+        )
         if not allowed:
-            raise QuotaExceeded(quota_message(self._account, status))
+            raise QuotaExceeded(quota_message(self._account, status, reason))
         return await self._inner._structured(*args, **kwargs)

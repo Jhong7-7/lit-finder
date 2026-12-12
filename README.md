@@ -73,6 +73,23 @@ copy .env.example .env           # 填入 LLM_API_KEY 与 OPENALEX_EMAIL（不�
 2. 在 App 设置 → Secrets 中参照 `.streamlit/secrets.toml.example` 填入 `LITFINDER_CLOUD_MODE` / `OWNER_PASSCODE` / `LLM_API_KEY` 等；
 3. 三种身份：**站长**（口令解锁服务端 Key）／**访客 BYOK**（自备 Key，内网地址被 SSRF 拦截）／**访客免费**（0-LLM 功能全可用）。
 
+#### 🎟️ 站长发码器（v2.3.1）
+
+站长用 `OWNER_PASSCODE` 解锁后，侧边栏会多出一个「🎟️ 站长发码器」折叠区（**未解锁的访客看不到，页面也不会渲染任何密钥或口令**）。里面四套场景预设一键出码：
+
+| 预设 | 有效期 | 每日共享额度 | 单会话防刷 | 免排队 |
+|---|---|---|---|---|
+| 👨‍🏫 老师 | 30 天 | 30 次 | 不限 | 是 |
+| 💼 面试官 | 14 天 | 20 次 | 不限 | 是 |
+| 🎓 同学 | 7 天 | 15 次 | 不限 | 否 |
+| 🌐 朋友圈体验 | 3 天 | 50 次（全池熔断） | 5 次/会话 | 否 |
+
+- 发码器与命令行 `scripts/gen_invite.py` 共用同一个签发函数（`core/vip_auth.generate_invite_token`），两边签出的码可以互验，不存在两套口径；
+- 「单会话防刷」按**浏览器会话**（标签页级）计数，命中 SQLite 缓存与 0-LLM 精准直查都不扣次；超限时提示「您本次体验额度已用完」，而共享池见底时提示「今日共享体验额度已满」，两种都附带 0-LLM 出路；
+  > 诚实说明：换个新标签页会拿到新会话、计数归零，所以它是「提高刷量成本」，不是绝对防护；真正的止损是下面那条每日共享熔断。朋友圈场景请**只发一枚码**（同一个 `account_id` 才共用 50 次池），重复发码等于各开一池。
+- 配好 `LITFINDER_PUBLIC_URL`（如 `https://xxx.streamlit.app`）后发码器会自动拼出 `?invite=` 免输直链，也可以每次临时填写；
+- 发码器会给出 `account_id`，把它加进 `LITFINDER_REVOKED_INVITES` 即可随时吊销；**v2.2 已签发的旧邀请码继续有效**（旧码不含 `psl` 键，按「不限单会话次数」解析）。
+
 ---
 
 ## 📂 目录结构
@@ -103,11 +120,11 @@ scripts/               辅助脚本
   ├─ mcp_server.py         对外 MCP 工具壳（stdio）
   ├─ eval_benchmark.py     检索质量基准（Recall@10 / P@10 / MRR / NDCG@10）
   ├─ smoke_test.py         冒烟测试
-  ├─ gen_invite.py         特邀邀请码签发（v2.2）
+  ├─ gen_invite.py         特邀邀请码签发（v2.3.1：与网页发码器同一口径）
   ├─ sandbox_v22.py        云端环境沙盒实测（v2.2）
   ├─ check_cloud_boot.py   部署前云端冷启动自检
   └─ start-litfinder.cmd   Windows 一键启动
-tests/                 14 套回归自检（共 1355 项断言）
+tests/                 14 套回归自检（共 1414 项断言）
 ```
 
 ---
@@ -218,7 +235,7 @@ tests/                 14 套回归自检（共 1355 项断言）
 
 ## ✅ 自检
 
-14 套脚本共 **1355 项**断言，全部使用临时目录 / `:memory:` 与 Mock LLM，不污染本地库：
+14 套脚本共 **1414 项**断言，全部使用临时目录 / `:memory:` 与 Mock LLM，不污染本地库：
 
 ```bash
 .venv\Scripts\python.exe tests/check_fixes.py            # 44 项 基础回归
@@ -234,7 +251,7 @@ tests/                 14 套回归自检（共 1355 项断言）
 .venv\Scripts\python.exe tests/check_v161_quality.py     # 85 项 直查 / Embedding / SSRF 门禁
 .venv\Scripts\python.exe tests/check_v20_cloud.py        # 105 项 云端鉴权与配额
 .venv\Scripts\python.exe tests/check_v21_ui.py           # 101 项 UI 主题 / 吉祥物 / 术语
-.venv\Scripts\python.exe tests/check_v22_vip.py          # 117 项 特邀账户 / 名额池 / 沙盒回归
+.venv\Scripts\python.exe tests/check_v22_vip.py          # 176 项 特邀账户 / 发码器 / 防刷 / 名额池
 ```
 
 部署前再跑一次云端冷启动自检（不联网、不改仓库，覆盖「云端 ImportError」四类成因）：

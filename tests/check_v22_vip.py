@@ -476,6 +476,208 @@ check("无效邀请链接：候客厅可见「邀请链接无效」",
       "云端排队候客厅" in _bad_text and "邀请链接无效" in _bad_text, _bad_text[:220])
 check("无效邀请链接不放行", any("云端排队候客厅" in str(m.value) for m in at_bad_invite.markdown))
 
+# --------------------------------------------------------------------------- #
+# G. v2.3.1 站长发码器：预设 / 统一签发口径 / 单会话防刷 / 公开地址 / 向后兼容
+# --------------------------------------------------------------------------- #
+print("[G] 站长发码器（预设 · psl 单会话防刷 · 旧码兼容）")
+
+_set_env(OWNER_PASSCODE=PASSCODE, LITFINDER_INVITE_SECRET=SECRET,
+         LITFINDER_PUBLIC_URL=None, LITFINDER_REVOKED_INVITES=None, LITFINDER_VIP_ACCOUNTS=None)
+
+check("4 套场景预设齐全", set(va.PRESET_KEYS) == {"teacher", "interviewer", "classmate", "moments"},
+      str(va.PRESET_KEYS))
+check("朋友圈预设：共享池 50 / 单会话 5 / 不直通",
+      (va.INVITE_PRESETS["moments"]["daily_limit"], va.INVITE_PRESETS["moments"]["per_session_limit"],
+       va.INVITE_PRESETS["moments"]["bypass_queue"]) == (50, 5, False))
+check("老师预设：30 天 / 直通", (va.INVITE_PRESETS["teacher"]["days"],
+                              va.INVITE_PRESETS["teacher"]["bypass_queue"]) == (30, True))
+
+# ---- 统一签发入口：预设默认值 + psl 落进 payload ---- #
+_iss = va.generate_invite_token("朋友圈体验", preset_key="moments",
+                                base_url="https://lit.example.app/", now=NOW)
+check("预设默认值生效（3 天 / 50 / 5 / 不直通）",
+      (_iss.days, _iss.daily_limit, _iss.per_session_limit, _iss.bypass_queue) == (3, 50, 5, False),
+      f"{_iss.days}/{_iss.daily_limit}/{_iss.per_session_limit}/{_iss.bypass_queue}")
+check("签发结果自带 account_id 与指纹",
+      len(_iss.account_id) == 10 and len(_iss.fingerprint) == 16, _iss.account_id)
+check("base_url 拼接去尾斜杠", _iss.link == f"https://lit.example.app/?invite={_iss.token}", _iss.link[:40])
+check("分享文案含链接与次数",
+      _iss.link in _iss.share_text and "5 次" in _iss.share_text and "3 天" in _iss.share_text)
+check("分享文案绝不含口令/密钥", PASSCODE not in _iss.share_text and SECRET not in _iss.share_text)
+_acct_pool = va.verify_vip_access(_iss.token, now=NOW, whitelist=[])
+check("psl 可从邀请码还原", _acct_pool is not None and _acct_pool.per_session_limit == 5,
+      str(getattr(_acct_pool, "per_session_limit", None)))
+check("签发自检可验回（generate 内部已自检）",
+      va.parse_invite(_iss.token, now=NOW)[0].get("psl") == 5)
+
+# ---- 向后兼容：不写 psl 时 payload 与 v2.2 字节一致 ---- #
+_old = va.issue_invite("旧码", days=3, daily_limit=5, secret=va.invite_secret(), now=NOW)
+_old_body = json.loads(__import__("base64").urlsafe_b64decode(
+    _old.split(".")[1] + "=" * (-len(_old.split(".")[1]) % 4)).decode("utf-8"))
+check("psl=0 时 payload 不含 psl 键（旧码格式零变化）", "psl" not in _old_body, str(sorted(_old_body)))
+check("旧码验签通过且 psl 解析为 0",
+      (va.verify_vip_access(_old, now=NOW, whitelist=[]) or va.VipAccount("x")).per_session_limit == 0)
+check("同一个 payload 在 psl=0 / psl=3 下签名不同",
+      va.issue_invite("同一称呼", days=3, daily_limit=5, account_id="same01", now=NOW,
+                      secret=va.invite_secret(), per_session_limit=0)
+      != va.issue_invite("同一称呼", days=3, daily_limit=5, account_id="same01", now=NOW,
+                         secret=va.invite_secret(), per_session_limit=3))
+
+# ---- 公开地址读取 ---- #
+check("未配置公开地址 → 空串且不拼链接",
+      va.public_base_url() == "" and va.build_invite_link("LF1.a.b") == "")
+_set_env(LITFINDER_PUBLIC_URL="lit.example.app/")
+check("公开地址自动补 https 并去尾斜杠", va.public_base_url() == "https://lit.example.app",
+      va.public_base_url())
+check("链接优先用入参 base_url", va.build_invite_link("LF1.a.b", "https://x.io/") == "https://x.io/?invite=LF1.a.b")
+check("入参为空回落公开地址",
+      va.build_invite_link("LF1.a.b") == "https://lit.example.app/?invite=LF1.a.b")
+check("缺 token 不拼链接", va.build_invite_link("", "https://x.io") == "")
+_set_env(LITFINDER_PUBLIC_URL=None)
+
+# ---- 单会话防刷：与每日共享额度分线计数 ---- #
+va.reset_quota()
+_pool_acct = va.VipAccount("acc-pool", "朋友圈", daily_limit=50, per_session_limit=2)
+_ok1, _st1, _r1 = va.claim_llm_call_detailed("acc-pool", 50, session_id="sess-A", per_session_limit=2)
+_ok2, _st2, _r2 = va.claim_llm_call_detailed("acc-pool", 50, session_id="sess-A", per_session_limit=2)
+_ok3, _st3, _r3 = va.claim_llm_call_detailed("acc-pool", 50, session_id="sess-A", per_session_limit=2)
+check("会话内前 2 次放行、第 3 次拦下", _ok1 and _ok2 and not _ok3, f"{_ok1}/{_ok2}/{_ok3}")
+check("拦下原因 = session（而不是 daily）", _r3 == "session", _r3)
+check("会话超限不虚增会话用量", _st3["session_used"] == 2, str(_st3))
+check("换个会话仍可继续（防刷不误伤新访客）",
+      va.claim_llm_call_detailed("acc-pool", 50, session_id="sess-B", per_session_limit=2)[0])
+check("会话超限不影响每日共享计数继续累加",
+      va.quota_status("acc-pool", 50)["used"] == 3, str(va.quota_status("acc-pool", 50)))
+check("会话提示区分「本次体验额度」",
+      "本次体验额度已用完" in va.quota_message(_pool_acct, _st3, "session"))
+check("共享池耗尽提示说「今日共享体验额度已满」",
+      "今日共享体验额度已满" in va.quota_message(_pool_acct, {"used": 50, "limit": 50}, "daily"))
+check("无 psl 账户沿用 v2.2 文案（含「明日」与 BYOK）",
+      "明日" in va.quota_message(va.VipAccount("acc-plain", "老师", 30), {"used": 30, "limit": 30}))
+
+va.reset_quota()
+check("psl=0 时完全不设会话上限（旧码行为不变）",
+      all(va.claim_llm_call_detailed("acc-nolimit", 998, session_id="s", per_session_limit=0)[0]
+          for _ in range(3)))
+check("空 session_id 时不启用会话限额（本地/无会话场景不误拦）",
+      va.claim_llm_call_detailed("acc-nosid", 3, session_id="", per_session_limit=1)[0])
+_s0 = va.session_quota_status("acc-nosid", 0, "any")
+check("psl=0 的会话状态标记 enforced=0（不参与拦人）",
+      _s0["enforced"] == 0 and _s0["limit"] == 0, str(_s0))
+check("会话提示能直接读 session_quota_status 的字段",
+      "2/2" in va.quota_message(va.VipAccount("acc-pool", "池", 50, per_session_limit=2),
+                                {"session_used": 2, "session_limit": 2}, "session"))
+
+# ---- QuotaLLM 接线：外呼才扣、会话限额真正生效 ---- #
+va.reset_quota()
+_inner2 = _FakeInner()
+_llm2 = va.QuotaLLM(_inner2, va.VipAccount("acc-ql", "会话", 99, per_session_limit=1),
+                    session_id="sess-ql")
+_run(_llm2._structured("s", "u", object()))
+try:
+    _run(_llm2._structured("s", "u", object()))
+    _ql_blocked = False
+except va.QuotaExceeded as exc:
+    _ql_blocked = "本次体验额度已用完" in str(exc)
+check("QuotaLLM 命中会话上限抛 QuotaExceeded 且不调上游", _ql_blocked and _inner2.calls == 1,
+      f"{_ql_blocked}/{_inner2.calls}")
+va.reset_quota()
+
+# ---- 文案模板：四套预设各自的措辞 ---- #
+_msgs = {k: va.build_share_message(k, va.INVITE_PRESETS[k]["label"], 3, 50, 5, "LINK")
+         for k in va.PRESET_KEYS}
+check("老师文案含「老师您好」与「免排队」", "老师您好" in _msgs["teacher"] and "免排队" in _msgs["teacher"])
+check("面试官文案含「个人项目」", "个人项目" in _msgs["interviewer"])
+check("同学文案含「命中缓存不扣次」", "命中缓存不扣次" in _msgs["classmate"])
+check("朋友圈文案含「0-LLM 精准查单篇不限次」", "0-LLM 精准查单篇不限次" in _msgs["moments"])
+check("四套文案都带传入的链接", all("LINK" in m for m in _msgs.values()))
+
+# ---- 命令行与网页端同口径 ---- #
+_set_env(LITFINDER_INVITE_SECRET=SECRET, OWNER_PASSCODE=PASSCODE)
+_cli = subprocess.run(
+    [_sys.executable, str(BASE / "scripts" / "gen_invite.py"), "--preset", "moments",
+     "--label", "命令行朋友圈", "--base-url", "https://lit.example.app"],
+    capture_output=True, text=True, encoding="utf-8", timeout=120)
+check("命令行发码退出码 0", _cli.returncode == 0, _cli.stderr[-160:])
+_cli_token = ""
+for _line in _cli.stdout.splitlines():
+    if _line.startswith("邀请码"):
+        _cli_token = _line.split(":", 1)[1].strip()
+check("命令行输出邀请码", _cli_token.startswith("LF1."), _cli_token[:12])
+_cli_acct = va.verify_vip_access(_cli_token, now=time.time(), whitelist=[])
+check("命令行签出的码 psl=5 且可被网页端验签",
+      _cli_acct is not None and _cli_acct.per_session_limit == 5,
+      str(getattr(_cli_acct, "per_session_limit", None)))
+check("命令行输出含免输直通链接", "?invite=LF1." in _cli.stdout)
+check("命令行输出含分享文案", "免 Key 体验 5 次" in _cli.stdout)
+check("命令行输出不含口令/密钥", PASSCODE not in _cli.stdout and SECRET not in _cli.stdout)
+
+
+def _raises_runtime(fn) -> bool:
+    try:
+        fn()
+        return False
+    except RuntimeError:
+        return True
+
+
+_set_env(OWNER_PASSCODE=None, LITFINDER_INVITE_SECRET=None)
+check("无密钥时 generate_invite_token 抛 RuntimeError",
+      _raises_runtime(lambda: va.generate_invite_token("x")))
+_set_env(OWNER_PASSCODE=PASSCODE, LITFINDER_INVITE_SECRET=SECRET)
+
+
+# ---- 前端接线：仅站长可见 + 不泄露任何密钥 ---- #
+check("侧边栏存在站长发码器", "站长发码器" in app_src)
+_gen_pos = app_src.find("🎟️ 站长发码器")
+_gate_pos = app_src.rfind('if st.session_state.get("owner_unlocked"):', 0, _gen_pos)
+check("发码器被 owner_unlocked 严格门禁", 0 < _gate_pos < _gen_pos, f"{_gate_pos}/{_gen_pos}")
+check("发码器调用统一签发入口", "generate_invite_token(" in app_src)
+check("发码器不读取 OWNER_PASSCODE",
+      "OWNER_PASSCODE" not in app_src[_gen_pos:_gen_pos + 4000])
+check("发码器渲染处不出现 llm_api_key / invite_secret",
+      "llm_api_key" not in app_src[_gen_pos:_gen_pos + 4000]
+      and "invite_secret(" not in app_src[_gen_pos:_gen_pos + 4000])
+check("会话 ID 传入 QuotaLLM（单会话计数生效）", "session_id=_vip_session_id()" in app_src)
+check("入口前置检查也看会话额度", "session_quota_status(" in app_src)
+
+# AppTest：站长解锁后可见发码器并成功签出一枚码
+cg.reset_online_pool()
+_set_env(LITFINDER_CLOUD_MODE="1", OWNER_PASSCODE=PASSCODE, LITFINDER_INVITE_SECRET=SECRET,
+         LITFINDER_MAX_ONLINE_USERS="15", LITFINDER_PUBLIC_URL="https://lit.example.app")
+at_owner = AppTest.from_file(str(BASE / "app.py"), default_timeout=180)
+at_owner.session_state["session_id"] = "owner-gen-sess"
+at_owner.session_state["owner_unlocked"] = True
+at_owner = at_owner.run()
+check("站长模式 0 异常", len(at_owner.exception) == 0,
+      at_owner.exception[0].message[:160] if at_owner.exception else "")
+_gen_btn = [b for b in at_owner.button if getattr(b, "key", "") == "btn_owner_gen"]
+check("站长可见「生成邀请码」按钮", len(_gen_btn) == 1, str([getattr(b, "key", "") for b in at_owner.button]))
+if _gen_btn:
+    at_gen = _gen_btn[0].click().run()
+    check("点击生成 0 异常", len(at_gen.exception) == 0,
+          at_gen.exception[0].message[:160] if at_gen.exception else "")
+    _codes = [str(c.value) for c in at_gen.code]
+    check("页面出现 LF1 邀请码", any(v.startswith("LF1.") for v in _codes), str(_codes)[:120])
+    check("页面出现免输直链", any("?invite=LF1." in v for v in _codes))
+    check("页面未泄露口令/密钥",
+          not any(PASSCODE in v or SECRET in v for v in _codes))
+    _gen_token = next((v.strip() for v in _codes if v.strip().startswith("LF1.")), "")
+    check("页面签出的码可被独立验签（网页端=命令行同口径）",
+          va.verify_vip_access(_gen_token, now=time.time(), whitelist=[]) is not None, _gen_token[:14])
+
+# AppTest：未解锁的云端访客看不到发码器
+cg.reset_online_pool()
+_set_env(LITFINDER_MAX_ONLINE_USERS="15")
+at_guest = AppTest.from_file(str(BASE / "app.py"), default_timeout=180)
+at_guest.session_state["session_id"] = "guest-sess"
+at_guest = at_guest.run()
+check("未解锁访客看不到生成按钮",
+      not any(getattr(b, "key", "") == "btn_owner_gen" for b in at_guest.button))
+check("未解锁访客页面无「站长发码器」文字",
+      not any("站长发码器" in str(m.value) for m in at_guest.markdown))
+cg.reset_online_pool()
+
 # 清理环境，避免影响后续套件
 _set_env(LITFINDER_CLOUD_MODE=None, OWNER_PASSCODE=None, LITFINDER_INVITE_SECRET=None,
          LITFINDER_MAX_ONLINE_USERS=None, LITFINDER_SESSION_TTL_MIN=None,

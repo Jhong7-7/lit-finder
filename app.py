@@ -22,7 +22,7 @@ import streamlit as st
 from dotenv import load_dotenv
 
 BASE = Path(__file__).resolve().parent
-BUILD_TAG = "v2.2.1"  # 侧边栏可见：每次改动递增，用于确认云端跑的是哪次构建
+BUILD_TAG = "v2.3.2"  # 侧边栏可见：每次改动递增，用于确认云端跑的是哪次构建
 sys.path.insert(0, str(BASE))
 if os.getenv("LITFINDER_SKIP_DOTENV") != "1":  # 置 1 可跳过 .env，用于模拟云端冷启动自检
     load_dotenv(BASE / ".env")
@@ -63,11 +63,16 @@ from core.cloud_guard import (  # noqa: E402  v2.0：云端双模式鉴权与配
     verify_owner_passcode,
 )
 from core.vip_auth import (  # noqa: E402  v2.2：特邀账户 / 邀请码 / 每日配额
+    INVITE_PRESETS,
     QuotaLLM,
     VipAccount,
+    build_invite_link,
+    generate_invite_token,
     invite_secret_hint,
+    public_base_url,
     quota_message,
     quota_status,
+    session_quota_status,
     verify_vip_access,
 )
 from core import analyzer as academic  # noqa: E402  模块级引用：便于单测替换雷达/体检入口
@@ -257,14 +262,26 @@ def apply_auth_to_config(cfg: Dict[str, object], auth: RuntimeAuth) -> Dict[str,
     return cfg
 
 
+def _vip_session_id() -> str:
+    """当前浏览器会话 ID（v2.3.1 单会话防刷的计数键；本地模式可能为空）。"""
+    return str(st.session_state.get("session_id") or "")
+
+
 def llm_gate(feature: str) -> bool:
     """云端 guest_free 模式拦截付费 LLM 功能并渲染解锁提示；返回 True = 放行。
 
     v2.2：特邀账户在功能入口做一次额度前置检查（剩余 0 次直接拦下，避免白跑流程）。
+    v2.3.1：同时检查单会话防刷额度，两类上限给不同提示。
     """
     if not (CLOUD_MODE and auth.role == "guest_free"):
         _acct = _vip_account()
         if _acct is not None:
+            _psl = int(getattr(_acct, "per_session_limit", 0) or 0)
+            if _psl > 0:
+                _sess = session_quota_status(_acct.account_id, _psl, _vip_session_id())
+                if _sess["enforced"] and _sess["remaining"] <= 0:
+                    st.warning("⚠️ " + quota_message(_acct, _sess, "session"))
+                    return False
             _status = quota_status(_acct.account_id, _acct.daily_limit)
             if _status["remaining"] <= 0:
                 st.warning("⚠️ " + quota_message(_acct, _status))
@@ -296,8 +313,9 @@ def make_llm(cfg: Dict[str, object]):
             temperature=float(cfg["temperature"]),
         )
         _acct = _vip_account()
-        # v2.2：特邀账户的每次真实外呼在此结算每日配额（缓存命中不经过这里）
-        return QuotaLLM(client, _acct) if _acct is not None else client
+        # v2.2：特邀账户的每次真实外呼在此结算配额（缓存命中不经过这里）
+        # v2.3.1：一并带上会话 ID，命中「单会话防刷」上限时也在这里拦下
+        return QuotaLLM(client, _acct, session_id=_vip_session_id()) if _acct is not None else client
     return MockLLMClient()
 
 
@@ -1555,6 +1573,12 @@ with st.sidebar:
         _vip_note = str(st.session_state.get("vip_notice") or "")
         if _vip_note:
             st.caption(_vip_note)
+        # v2.3.1：带单会话限额的邀请码（如朋友圈共享池）额外显示本会话余量
+        if int(getattr(_vip_side, "per_session_limit", 0) or 0) > 0:
+            _sess_live = session_quota_status(_vip_side.account_id,
+                                              _vip_side.per_session_limit, _vip_session_id())
+            st.caption(f"本会话 AI 余量 {_sess_live['remaining']}/{_sess_live['limit']}"
+                       "（0-LLM 精准直查不限次）")
     elif CLOUD_MODE and st.session_state.get("vip_notice"):
         st.caption(str(st.session_state.get("vip_notice")))
 
@@ -1596,6 +1620,88 @@ with st.sidebar:
             if _probe:
                 _ok, _why = validate_public_api_base(_probe)
                 st.caption(("✅ api_base 校验通过" if _ok else f"❌ {_why}（将降级为免费直查模式）"))
+
+        # ---- v2.3.1：站长发码器（仅站长口令解锁后可见，绝不显示任何密钥/口令） ---- #
+        if st.session_state.get("owner_unlocked"):
+            with st.expander("🎟️ 站长发码器（4 套场景预设）"):
+                st.caption("仅站长口令解锁后出现。签出的邀请码只含「额度 + 有效期」的签名载荷，"
+                           "不含任何 API Key、也不含站长口令；account_id 可用于随时吊销。")
+                _preset_key = st.selectbox(
+                    "场景预设",
+                    list(INVITE_PRESETS.keys()),
+                    format_func=lambda k: INVITE_PRESETS[k]["name"],
+                    key="owner_gen_preset",
+                )
+                _preset = INVITE_PRESETS.get(_preset_key, INVITE_PRESETS["classmate"])
+                # 切换预设时把该预设的默认值写进其余控件（必须在控件实例化之前写）
+                if st.session_state.get("owner_gen_preset_seen") != _preset_key:
+                    st.session_state["owner_gen_preset_seen"] = _preset_key
+                    st.session_state["owner_gen_label"] = str(_preset["label"])
+                    st.session_state["owner_gen_days"] = int(_preset["days"])
+                    st.session_state["owner_gen_daily"] = int(_preset["daily_limit"])
+                    st.session_state["owner_gen_psl"] = int(_preset["per_session_limit"])
+                    st.session_state["owner_gen_bypass"] = bool(_preset["bypass_queue"])
+                st.text_input("称呼 / 备注（收码人可见）", key="owner_gen_label",
+                              max_chars=40)
+                _c1, _c2 = st.columns(2)
+                with _c1:
+                    st.number_input("有效天数", min_value=1, max_value=365, step=1,
+                                    key="owner_gen_days")
+                with _c2:
+                    st.number_input("每日共享额度", min_value=1, max_value=500, step=5,
+                                    key="owner_gen_daily")
+                st.number_input("单会话防刷（0 = 不限制）", min_value=0, max_value=100, step=1,
+                                key="owner_gen_psl",
+                                help=">0 时每个浏览器会话另算上限；命中 SQLite 缓存与 0-LLM 直查"
+                                     "都不扣次。朋友圈预设默认 5，配合每日共享池防转发刷量。")
+                st.checkbox("免排队直通（无视云端在线人数上限）", key="owner_gen_bypass")
+                st.text_input("account_id（可选，留空随机 10 位 hex）", key="owner_gen_account",
+                              max_chars=40, help="吊销时把它加进 LITFINDER_REVOKED_INVITES 即可")
+                if not st.session_state.get("owner_gen_base"):
+                    st.session_state["owner_gen_base"] = public_base_url()
+                st.text_input("站点地址（用于拼免输链接）", key="owner_gen_base",
+                              placeholder="https://xxx.streamlit.app")
+                if _preset_key == "moments":
+                    st.caption("🌐 朋友圈预设 = 共享池：同一个链接所有人共用每日额度，"
+                               "每个会话另有 5 次上限，超了会自动提示改用 0-LLM 直查。")
+                if st.button("🎟️ 生成邀请码", key="btn_owner_gen", type="primary",
+                             width="stretch"):
+                    try:
+                        _issued = generate_invite_token(
+                            str(st.session_state.get("owner_gen_label") or ""),
+                            days=int(st.session_state.get("owner_gen_days") or 0),
+                            daily_limit=int(st.session_state.get("owner_gen_daily") or 0),
+                            per_session_limit=int(st.session_state.get("owner_gen_psl") or 0),
+                            bypass_queue=bool(st.session_state.get("owner_gen_bypass")),
+                            account_id=str(st.session_state.get("owner_gen_account") or "").strip()
+                            or None,
+                            base_url=str(st.session_state.get("owner_gen_base") or ""),
+                            preset_key=_preset_key,
+                        )
+                        st.session_state["owner_invite_out"] = {
+                            **_issued.as_dict(), "share_text": _issued.share_text,
+                            "fingerprint": _issued.fingerprint,
+                        }
+                    except RuntimeError as exc:  # 密钥缺失 / 自检失败，只报原因不报密钥
+                        st.session_state["owner_invite_out"] = {"error": str(exc)}
+                _out = st.session_state.get("owner_invite_out") or {}
+                if _out.get("error"):
+                    st.error(f"签发失败：{_out['error']}")
+                elif _out.get("token"):
+                    st.caption(f"已签发 ｜ 称呼 {_out.get('label')} ｜ {_out.get('days')} 天 ｜ "
+                               f"每日 {_out.get('daily_limit')} 次 ｜ 单会话 "
+                               f"{_out.get('per_session_limit') or '不限'} ｜ "
+                               f"指纹 {_out.get('fingerprint')}")
+                    st.caption("↓ 以下对应**上一次点击生成**时的参数；改了上面的数字请再点一次生成。")
+                    if _out.get("link"):
+                        st.caption("免输直通链接（直接发这个）")
+                        st.code(str(_out["link"]), language="text")
+                    else:
+                        st.caption("⚠️ 未填站点地址，只能发邀请码本身（记得让对方粘进「站长 / 特邀通道」）")
+                    st.caption("分享文案")
+                    st.code(str(_out.get("share_text") or _out.get("token")), language="text")
+                    st.caption(f"邀请码 ｜ account_id `{_out.get('account_id')}`（吊销用）")
+                    st.code(str(_out.get("token")), language="text")
         st.markdown("---")
 
     st.markdown("---")
