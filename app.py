@@ -78,6 +78,10 @@ from core.vip_auth import (  # noqa: E402  v2.2：特邀账户 / 邀请码 / 每
 from core import analyzer as academic  # noqa: E402  模块级引用：便于单测替换雷达/体检入口
 from core.translate import translate_academic  # noqa: E402  v2.0：按需学术翻译（缓存复用）
 from core.glossary import render_glossary_sheet, term_popover  # noqa: E402  v2.1：可点术语释义
+import importlib as _importlib  # noqa: E402
+import core.ui_theme as _ui_theme_mod  # noqa: E402
+if not hasattr(_ui_theme_mod, "invite_summary_card_html"):
+    _importlib.reload(_ui_theme_mod)
 from core.ui_theme import (  # noqa: E402  v2.1：星辉纸感主题 + 吉祥物安全加载
     AI_MARK,
     brand_identity_card,
