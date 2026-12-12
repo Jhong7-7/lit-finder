@@ -50,11 +50,21 @@ from core.cloud_guard import (  # noqa: E402  v2.0：云端双模式鉴权与配
     RuntimeAuth,
     check_pdf_quota,
     evict_pdf_uploads,
+    get_online_pool,
     is_cloud_mode,
     pdf_session_quota,
+    pdf_slot_busy_message,
     resolve_runtime_auth,
+    run_in_pdf_slot,
     validate_public_api_base,
     verify_owner_passcode,
+)
+from core.vip_auth import (  # noqa: E402  v2.2：特邀账户 / 邀请码 / 每日配额
+    QuotaLLM,
+    VipAccount,
+    quota_message,
+    quota_status,
+    verify_vip_access,
 )
 from core import analyzer as academic  # noqa: E402  模块级引用：便于单测替换雷达/体检入口
 from core.translate import translate_academic  # noqa: E402  v2.0：按需学术翻译（缓存复用）
@@ -66,6 +76,7 @@ from core.ui_theme import (  # noqa: E402  v2.1：星辉纸感主题 + 吉祥物
     inject_theme_css,
     meta_pills_html,
     render_mascot,
+    vip_badge_html,
 )
 from core.parser import ParsedDocument, parse_document  # noqa: E402
 from core.report import (  # noqa: E402
@@ -243,27 +254,46 @@ def apply_auth_to_config(cfg: Dict[str, object], auth: RuntimeAuth) -> Dict[str,
 
 
 def llm_gate(feature: str) -> bool:
-    """云端 guest_free 模式拦截付费 LLM 功能并渲染解锁提示；返回 True = 放行。"""
+    """云端 guest_free 模式拦截付费 LLM 功能并渲染解锁提示；返回 True = 放行。
+
+    v2.2：特邀账户在功能入口做一次额度前置检查（剩余 0 次直接拦下，避免白跑流程）。
+    """
     if not (CLOUD_MODE and auth.role == "guest_free"):
+        _acct = _vip_account()
+        if _acct is not None:
+            _status = quota_status(_acct.account_id, _acct.daily_limit)
+            if _status["remaining"] <= 0:
+                st.warning("⚠️ " + quota_message(_acct, _status))
+                return False
         return True
     st.warning(
         f"🔒 **{feature}** 需要 LLM Key，当前为 🆓 免费直查模式。\n\n"
-        "解锁方式（二选一）：① 站长在左侧「🔑 站长口令解锁」输入口令；"
-        "② 在左侧「🧩 访客自备 API Key」填入自己的 Key。\n\n"
+        "解锁方式（三选一）：① 站长在左侧「🔑 站长 / 特邀通道」输入口令；"
+        "② 用带 `?invite=` 的免输链接进入；"
+        "③ 在左侧「🧩 访客自备 API Key」填入自己的 Key。\n\n"
         "0-LLM 功能不受影响：🔎 精准查单篇、🕸️ 引文滚雪球、📚 本地库检索均可正常使用。"
     )
     return False
 
 
+def _vip_account() -> Optional[VipAccount]:
+    """当前会话的特邀账户（无则 None）。只读取会话对象，绝不触发网络/密钥读取。"""
+    account = st.session_state.get("vip_account")
+    return account if isinstance(account, VipAccount) else None
+
+
 def make_llm(cfg: Dict[str, object]):
     if cfg["llm_key"]:
-        return LLMClient(
+        client: Any = LLMClient(
             api_key=str(cfg["llm_key"]),
             base_url=str(cfg["llm_base"]),
             model=str(cfg["llm_model"]),
             structured_mode=str(cfg["structured"]),
             temperature=float(cfg["temperature"]),
         )
+        _acct = _vip_account()
+        # v2.2：特邀账户的每次真实外呼在此结算每日配额（缓存命中不经过这里）
+        return QuotaLLM(client, _acct) if _acct is not None else client
     return MockLLMClient()
 
 
@@ -282,6 +312,73 @@ def secret_list(cfg: Dict[str, object]) -> List[str]:
     return [str(cfg.get(k) or "") for k in ("llm_key", "s2_key", "emb_key")]
 
 
+def render_cloud_lobby(pool_status: Dict[str, Any]) -> None:
+    """☁️ 云端排队候客厅：满员时只渲染这一屏（随后 st.stop()），不加载任何重组件。
+
+    站长口令与特邀邀请码都在这里可解锁：验证通过即写会话状态，下一次 rerun 直接放行。
+    """
+    st.markdown(
+        f'<div class="lf-lobby-title">{AI_MARK} 云端排队候客厅</div>',
+        unsafe_allow_html=True,
+    )
+    # v2.2.1：候客厅在 st.stop() 之前渲染，侧边栏尚未加载，
+    # 因此「邀请链接无效 / 身份已验证但需等位」这类提示必须在这里补上，
+    # 否则用户会以为点了没反应（沙盒实测发现）。
+    _lobby_note = str(st.session_state.get("vip_notice") or "")
+    if _lobby_note:
+        (st.warning if _lobby_note.startswith("⚠️") else st.info)(_lobby_note)
+    left, right = st.columns([1, 2.2])
+    with left:
+        render_mascot("empty", 150)
+    with right:
+        st.markdown("**当前云端席位已满，学士猫正抱着书在门外等你。**")
+        _normal = int(pool_status.get("normal_online", pool_status.get("online", 0)) or 0)
+        _cap = int(pool_status.get("capacity", 0) or 0)
+        _vip_on = int(pool_status.get("vip_online", 0) or 0)
+        _seat = f"普通席位 {_normal} / {_cap}"
+        if _vip_on:
+            _seat += f" ｜ 特邀在线 {_vip_on}（不占普通席位）"
+        st.caption(
+            f"{_seat} ｜ 空位会在约 {float(pool_status.get('ttl_min', 10) or 10):.0f} 分钟无操作后自动让出。"
+            "0-LLM 功能（精准查单篇 / 引文滚雪球 / 本地库检索）不需要排队，但需要先拿到席位。"
+        )
+        if st.button("🔄 刷新看看有没有空位", type="primary", key="btn_lobby_refresh", width="stretch"):
+            st.rerun()
+    with st.expander("🔑 站长 / 特邀通道"):
+        st.caption("站长口令或特邀邀请码都填这里；验证通过后本会话直接放行，不再占用普通席位。")
+        _lobby_code = st.text_input("口令 / 邀请码", type="password", key="lobby_code_in")
+        if st.button("验证并进入", key="btn_lobby_unlock", width="stretch"):
+            _vip_try = verify_vip_access(_lobby_code)
+            if _vip_try is not None:
+                st.session_state["vip_account"] = _vip_try
+                if _vip_try.bypass_queue:
+                    st.session_state["vip_notice"] = f"✦ 已通过特邀通道进入：{_vip_try.label}"
+                else:
+                    # v2.2.1：非直通特邀仍受普通席位限制；必须说清楚「已验证，需等位」，
+                    # 否则 rerun 后又回到候客厅，用户会误判为验证失败（沙盒实测发现）。
+                    st.session_state["vip_notice"] = (
+                        f"✦ 身份已验证（{_vip_try.label}），但当前普通席位已满："
+                        "空位释放后点「刷新看看有没有空位」即可进入；急用可联系站长开通直通。"
+                    )
+                st.rerun()
+            elif verify_owner_passcode(st.session_state, _lobby_code):
+                st.success("已解锁站长通道，正在进入…")
+                st.rerun()
+            elif st.session_state.get("owner_locked_out"):
+                st.error("口令错误次数过多，已锁定 30 秒，请稍后再试。")
+            else:
+                st.error("口令 / 邀请码不正确，或该邀请码已过期、已被吊销。")
+
+
+def render_pool_left_screen() -> None:
+    """🚪 主动让位后的停留页：不再自动占位，需本人点「重新排队」才回来。"""
+    st.info("🚪 你已离开云端席位，其他同学可以使用这个位置。"
+            "重新检索时点下面的按钮即可重新排队。")
+    if st.button("↩️ 重新排队进入", key="btn_pool_rejoin", width="stretch"):
+        st.session_state["pool_released"] = False
+        st.rerun()
+
+
 @st.cache_data(show_spinner=False)
 def cached_parse(filename: str, data: bytes) -> ParsedDocument:
     """按文件字节流缓存解析结果，交互重跑时不再重复解析 PDF。"""
@@ -289,13 +386,19 @@ def cached_parse(filename: str, data: bytes) -> ParsedDocument:
 
 
 def _parse_uploaded(filename: str, data: bytes) -> Optional[ParsedDocument]:
-    """上传解析的 UI 兜底封装：解析异常不拖垮整页（v2.0 Phase B 提取复用）。"""
-    try:
-        return cached_parse(filename, data)
-    except Exception as exc:  # noqa: BLE001
-        st.session_state["parsed"] = None
-        st.error(f"解析失败：{type(exc).__name__}: {exc}")
+    """上传解析的 UI 兜底封装：解析异常不拖垮整页（v2.0 Phase B 提取复用）。
+
+    v2.2：云端走 PDF 并发槽位（非阻塞），槽位满时只提示稍后重试，不踢出用户。
+    """
+    _ok, parsed, _exc = run_in_pdf_slot(lambda: cached_parse(filename, data))
+    if not _ok:
+        st.warning("⏳ " + pdf_slot_busy_message())
         return None
+    if _exc is not None:
+        st.session_state["parsed"] = None
+        st.error(f"解析失败：{type(_exc).__name__}: {_exc}")
+        return None
+    return parsed
 
 
 def display_frame(records: List[Dict[str, Any]]) -> pd.DataFrame:
@@ -727,19 +830,22 @@ def render_deep_extract_block(rows: List[Any], selected_ids: Optional[set], key_
         else:
             diag: Dict[str, Any] = {"warnings": []}
             papers = [_row_paper_payload(r) for r in target_rows]
-            try:
-                with st.spinner("本地解析 PDF → 证据路由 → 模型抽表 → 坐标核验…"):
-                    result = asyncio.run(
-                        rk.deep_extract_with_provenance(
-                            papers, cols, storage,
-                            pdf_bytes_map=dict(st.session_state.get("pdf_uploads") or {}),
-                            diagnostics=diag, llm=make_llm(cfg),
-                        )
-                    )
-            except Exception as exc:  # noqa: BLE001 - UI 兜底，失败不污染旧结果
+            # v2.2：PDF 重任务并发槽位（非阻塞）。槽位满只提示稍后重试，绝不把用户踢出会话。
+            _pdf_job = lambda: asyncio.run(  # noqa: E731 - 一次性闭包，保持原有调用链不变
+                rk.deep_extract_with_provenance(
+                    papers, cols, storage,
+                    pdf_bytes_map=dict(st.session_state.get("pdf_uploads") or {}),
+                    diagnostics=diag, llm=make_llm(cfg),
+                )
+            )
+            with st.spinner("本地解析 PDF → 证据路由 → 模型抽表 → 坐标核验…"):
+                _slot_ok, result, _slot_exc = run_in_pdf_slot(_pdf_job)
+            if not _slot_ok:
+                st.warning("⏳ " + pdf_slot_busy_message())
+            elif _slot_exc is not None:  # UI 兜底，失败不污染旧结果
                 st.session_state["deep_extract_result"] = None
                 st.session_state["deep_extract_note"] = ""
-                st.error(f"深度抽表失败：{type(exc).__name__}: {exc}")
+                st.error(f"深度抽表失败：{type(_slot_exc).__name__}: {_slot_exc}")
             else:
                 st.session_state["deep_extract_result"] = {"papers": result, "diag": diag,
                                                            "auto": auto_pick}
@@ -1361,6 +1467,42 @@ if CLOUD_MODE:
         cleanup_stale_session_dbs()
     except Exception:  # noqa: BLE001 - 清理失败不影响会话
         pass
+    # ---- v2.2：邀请链接自动登录（校验通过即写会话，并立刻清理 URL 参数防截图外泄） ---- #
+    _invite_in_url = ""
+    try:
+        _invite_in_url = str(st.query_params.get("invite") or "").strip()
+    except Exception:  # noqa: BLE001 - 老版本 Streamlit / 无 query 上下文
+        _invite_in_url = ""
+    if _invite_in_url:
+        if not isinstance(st.session_state.get("vip_account"), VipAccount):
+            _acct_link = verify_vip_access(_invite_in_url)
+            if _acct_link is not None:
+                st.session_state["vip_account"] = _acct_link
+                st.session_state["vip_notice"] = f"✦ 已通过邀请链接进入：{_acct_link.label}"
+            else:
+                st.session_state["vip_notice"] = "⚠️ 邀请链接无效 / 已过期 / 已吊销，可改用站长口令或自备 Key。"
+        try:  # 无论成功失败都抹掉 URL 里的码，避免被截图或转发复用
+            del st.query_params["invite"]
+        except Exception:  # noqa: BLE001
+            pass
+
+# ---- v2.2：云端在线名额池（仅云端生效；本地完全放行） ---- #
+if CLOUD_MODE:
+    if st.session_state.get("pool_released"):
+        render_pool_left_screen()
+        st.stop()
+    _vip_for_gate = _vip_account()
+    _pool = get_online_pool()
+    # bypass 决定能否超限直通；vip 仅用于「特邀在线 n」展示（非直通特邀仍占普通席位）
+    _bypass_queue = bool(st.session_state.get("owner_unlocked")) or bool(
+        _vip_for_gate is not None and _vip_for_gate.bypass_queue)
+    _is_vip = bool(st.session_state.get("owner_unlocked")) or _vip_for_gate is not None
+    _admit = _pool.admit(st.session_state.get("session_id", ""),
+                         bypass=_bypass_queue, vip=_is_vip)
+    if not _admit.get("admitted"):
+        render_cloud_lobby(_pool.status())
+        st.stop()
+
 auth: RuntimeAuth = resolve_runtime_auth(st.session_state)
 ec_manager = get_config_manager()
 cfg = read_config(ec_manager.config)
@@ -1384,14 +1526,28 @@ columns: List[str] = [line.strip() for line in str(st.session_state["cols_area"]
 with st.sidebar:
     # ---- v2.1：紧凑品牌身份卡（头像 + 标题 + 一句话定位 + 运行模式胶囊） ---- #
     if CLOUD_MODE:
-        _ROLE_BADGE = {"owner": "🔑 站长模式", "guest_byok": "👤 访客自备 Key",
-                       "guest_free": "🆓 云端访客"}
+        _ROLE_BADGE = {"owner": "🔑 站长模式", "vip": "✦ 特邀通道",
+                       "guest_byok": "👤 访客自备 Key", "guest_free": "🆓 云端访客"}
         _mode_pill = _ROLE_BADGE.get(auth.role, auth.role)
     elif cfg["llm_key"]:
         _mode_pill = "🏠 本地全功能"
     else:
         _mode_pill = "🧪 本地 · 离线评估"
     brand_identity_card(_mode_pill)
+
+    # ---- v2.2：特邀账户柔和徽章（称呼 + 今日余量，绝不显示任何 Key 片段） ---- #
+    _vip_side = _vip_account()
+    if _vip_side is not None:
+        _vip_live = quota_status(_vip_side.account_id, _vip_side.daily_limit)
+        st.markdown(
+            vip_badge_html(_vip_side.label, _vip_live["remaining"], _vip_live["limit"]),
+            unsafe_allow_html=True,
+        )
+        _vip_note = str(st.session_state.get("vip_notice") or "")
+        if _vip_note:
+            st.caption(_vip_note)
+    elif CLOUD_MODE and st.session_state.get("vip_notice"):
+        st.caption(str(st.session_state.get("vip_notice")))
 
     # ---- v2.0：云端模式鉴权折叠区（身份胶囊已并入品牌卡） ---- #
     if CLOUD_MODE:
@@ -1400,17 +1556,24 @@ with st.sidebar:
         if auth.notes:
             for _note in auth.notes[:3]:
                 st.caption("ℹ️ " + _note)
-        with st.expander("🔑 站长口令解锁"):
-            _code_in = st.text_input("口令", type="password", key="owner_code_in")
+        with st.expander("🔑 站长 / 特邀通道"):
+            st.caption("站长填口令；特邀同学填邀请码（或直接用带 `?invite=` 的免输链接）。"
+                       "两者都只在本会话生效，且绝不显示任何服务端 Key。")
+            _code_in = st.text_input("口令 / 邀请码", type="password", key="owner_code_in")
             if st.button("解锁", key="btn_owner_unlock", width="stretch"):
-                if verify_owner_passcode(st.session_state, _code_in):
+                _vip_try_side = verify_vip_access(_code_in)
+                if _vip_try_side is not None:
+                    st.session_state["vip_account"] = _vip_try_side
+                    st.session_state["vip_notice"] = f"✦ 已通过特邀通道进入：{_vip_try_side.label}"
+                    st.rerun()
+                elif verify_owner_passcode(st.session_state, _code_in):
                     st.success("已解锁：本次会话启用服务端 Key。")
                     st.rerun()
                 elif st.session_state.get("owner_locked_out"):
                     st.error("口令错误次数过多，已锁定 30 秒，请稍后再试。")
                 else:
                     _left = 5 - int(st.session_state.get("owner_fail_count") or 0)
-                    st.error(f"口令不正确（剩余 {_left} 次尝试机会）")
+                    st.error(f"口令 / 邀请码不正确（剩余 {_left} 次尝试机会）")
         with st.expander("🧩 访客自备 API Key（BYOK）"):
             st.caption("填入你自己的 OpenAI 兼容 Key；API Base 必须是**公网 https** 地址"
                        "（内网 / 回环地址会被拦截）。Key 仅保存在本会话，绝不落盘。")
@@ -1633,6 +1796,23 @@ with st.sidebar:
 
     # v2.1：术语速查表集中入口（新手随时翻看全部词条）
     render_glossary_sheet()
+
+    # ---- v2.2：云端在线微状态 + 主动让位 ---- #
+    if CLOUD_MODE:
+        try:
+            _pool_view = get_online_pool().status()
+        except Exception:  # noqa: BLE001 - 状态读取失败不影响主流程
+            _pool_view = {}
+        if _pool_view:
+            _seat_text = f"☁️ 云端在线：{_pool_view['normal_online']} / {_pool_view['capacity']}（普通席位）"
+            if _pool_view.get("vip_online"):
+                _seat_text += f" ｜ ✦ 特邀 {_pool_view['vip_online']}"
+            st.caption(f"{_seat_text}（{_pool_view['ttl_min']:.0f} 分钟无操作自动让位）")
+            if st.button("🚪 离开并释放名额", key="btn_leave_pool", width="stretch",
+                         help="把席位让给后面的同学；重新检索时点「重新排队进入」即可回来。"):
+                get_online_pool().release(st.session_state.get("session_id", ""))
+                st.session_state["pool_released"] = True
+                st.rerun()
 
     if st.button("重置会话"):
         for key in list(st.session_state.keys()):

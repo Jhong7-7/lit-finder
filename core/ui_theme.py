@@ -139,6 +139,15 @@ def brand_identity_card(mode_label: str) -> None:
     )
 
 
+def vip_badge_html(label: str, remaining: int, limit: int) -> str:
+    """v2.2：侧边栏特邀通道柔和徽章（称呼 + 今日余量，不含任何密钥信息）。"""
+    safe_label = (str(label or "特邀用户")
+                  .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                  .replace('"', "&quot;"))[:20]
+    return (f'<div class="lf-vip-pill">✦ {safe_label}专属通道 · '
+            f'今日余量 {int(remaining)}/{int(limit)}</div>')
+
+
 def meta_pills_html(row: Any) -> str:
     """文献卡片顶行胶囊徽章：年份 / 期刊·数据源 / OA 免费全文 / 被引 / 高相关。"""
     year = getattr(row, "year", None) or "年份未标注"
@@ -267,6 +276,18 @@ def inject_theme_css() -> str:
 .lf-dot-green {{ background: var(--lf-green); }}
 .lf-dot-amber {{ background: var(--lf-amber); }}
 .lf-dot-pink {{ background: var(--lf-pink); }}
+
+/* ---- v2.2：特邀通道徽章 + 云端候客厅标题 ---- */
+.lf-vip-pill {{
+  display: block; margin: 6px 0 2px; padding: 4px 10px;
+  background: var(--lf-gold-bg); color: var(--lf-gold-deep);
+  border: 1px solid var(--lf-gold); border-radius: 8px;
+  font-size: 12px; font-weight: 600; line-height: 1.6;
+}}
+.lf-lobby-title {{
+  font-size: 20px; font-weight: 700; color: var(--lf-primary);
+  margin: 8px 0 6px; letter-spacing: 0.5px;
+}}
 
 /* ---- Markdown 三线表轻斑马纹 ---- */
 [data-testid="stMarkdownContainer"] table {{

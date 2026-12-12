@@ -4,6 +4,8 @@
 SQLite / 全局单例；② 云端未过 OWNER_PASSCODE 绝不读部署方 Key（hmac.compare_digest，
 连错 5 次锁 30 秒）；③ 访客 api_base 仅放行公网 https；④ PDF 配额：云端锁死单文件 10MB、
 会话 5 份且 <=25MB（任何参数不可突破），本地单文件/累计最高 50MB（单文件可调、硬顶 50）。
+v2.2 追加：⑤ 云端在线名额池（TTL 回收 / 满员拦截 / 站长·特邀直通 / 主动释放）；
+⑥ PDF 重任务非阻塞信号量（异常安全释放，绝不把用户踢出会话）。
 """
 from __future__ import annotations
 
@@ -11,7 +13,9 @@ import hmac
 import ipaddress
 import os
 import socket
+import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -158,7 +162,7 @@ _OWNER_MAX_FAILS, _OWNER_COOLDOWN_SECONDS = 5, 30.0
 class RuntimeAuth:
     """一次会话解析出的运行时鉴权结果（密钥只存在于该实例，由调用方显式传递）。"""
 
-    role: str = "guest_free"  # local | owner | guest_byok | guest_free
+    role: str = "guest_free"  # local | owner | vip | guest_byok | guest_free
     llm_api_key: str = ""
     embedding_api_key: str = ""
     llm_api_base: str = ""
@@ -184,14 +188,43 @@ def verify_owner_passcode(session_state: Dict[str, Any], input_code: Any) -> boo
     return False
 
 
+def _vip_view(session_state: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """读取会话里的特邀账户（兼容 VipAccount 对象与纯 dict，二者都只取非敏感字段）。"""
+    raw = session_state.get("vip_account")
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        return {
+            "account_id": str(raw.get("account_id") or ""),
+            "label": str(raw.get("label") or "特邀用户"),
+            "daily_limit": int(raw.get("daily_limit") or 0),
+        }
+    return {
+        "account_id": str(getattr(raw, "account_id", "") or ""),
+        "label": str(getattr(raw, "label", "") or "特邀用户"),
+        "daily_limit": int(getattr(raw, "daily_limit", 0) or 0),
+    }
+
+
 def _server_auth(auth: RuntimeAuth, session_state: Dict[str, Any]) -> RuntimeAuth:
-    """owner：解锁服务端 Key；guest_byok：只用访客 Key（api_base 不过关即降级 guest_free）。"""
+    """owner：解锁服务端 Key；vip：站长额度但受限；guest_byok：只用访客 Key。"""
     if session_state.get("owner_unlocked"):
         auth.role = "owner"
         auth.llm_api_key = get_secret("LLM_API_KEY")
         auth.embedding_api_key = get_secret("EMBEDDING_API_KEY") or get_secret("LLM_API_KEY")
         auth.llm_api_base = get_secret("LLM_API_BASE")
         auth.embedding_api_base = get_secret("EMBEDDING_API_BASE")
+        return auth
+    vip = _vip_view(session_state)
+    if vip is not None and vip["account_id"]:
+        # 特邀：底层用站长 Key，但只在本进程内存中流转，前端与日志均无明文；
+        # 额度由 vip_auth.claim_llm_call 在外呼点扣减，站长专属管理项一律不开放。
+        auth.role = "vip"
+        auth.llm_api_key = get_secret("LLM_API_KEY")
+        auth.embedding_api_key = get_secret("EMBEDDING_API_KEY") or get_secret("LLM_API_KEY")
+        auth.llm_api_base = get_secret("LLM_API_BASE")
+        auth.embedding_api_base = get_secret("EMBEDDING_API_BASE")
+        auth.notes.append(f"特邀通道：{vip['label']}（站长额度，按日限额，密钥不下发前端）")
         return auth
     llm_base = str(session_state.get("guest_api_base") or "").strip()
     emb_base = str(session_state.get("guest_embedding_api_base") or "").strip()
@@ -222,7 +255,199 @@ def resolve_runtime_auth(session_state: Dict[str, Any]) -> RuntimeAuth:
         auth.llm_api_base = get_secret("LLM_API_BASE")
         auth.embedding_api_base = get_secret("EMBEDDING_API_BASE")
         return auth
-    if session_state.get("owner_unlocked") or str(session_state.get("guest_api_key") or "").strip():
+    if (session_state.get("owner_unlocked") or _vip_view(session_state) is not None
+            or str(session_state.get("guest_api_key") or "").strip()):
         return _server_auth(auth, session_state)
     auth.notes.append("云端免 Key 模式：0-LLM 功能可用，付费 LLM 调用被拦截")
     return auth
+
+
+# --------------------------------------------------------------------------- #
+# v2.2：云端在线人数名额池（TTL）与 PDF 重任务并发锁
+# 仅在 is_cloud_mode() 为 True 时由调用方启用；本地模式完全放行、零干扰。
+# --------------------------------------------------------------------------- #
+DEFAULT_MAX_ONLINE_USERS = 15
+DEFAULT_SESSION_TTL_MIN = 10.0
+DEFAULT_MAX_CONCURRENT_PDF = 2
+
+
+def _env_positive_number(key: str, default: float, cast: Any = int) -> Any:
+    """读正整数/正浮点配置：非法、缺失、<=0 一律回退默认值（绝不因配置错误放宽限制）。"""
+    raw = str(get_secret(key) or "").strip()
+    if not raw:
+        return cast(default)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return cast(default)
+    if value <= 0:
+        return cast(default)
+    return cast(value)
+
+
+def max_online_users() -> int:
+    return max(1, int(_env_positive_number("LITFINDER_MAX_ONLINE_USERS", DEFAULT_MAX_ONLINE_USERS, int)))
+
+
+def session_ttl_min() -> float:
+    return float(max(1, int(_env_positive_number("LITFINDER_SESSION_TTL_MIN", DEFAULT_SESSION_TTL_MIN, int))))
+
+
+def max_concurrent_pdf() -> int:
+    return max(1, int(_env_positive_number("LITFINDER_MAX_CONCURRENT_PDF", DEFAULT_MAX_CONCURRENT_PDF, int)))
+
+
+class OnlinePool:
+    """会话 UUID 的 TTL 名额池：过期自动清退、满员拒绝、VIP/站长直通。
+
+    线程安全：所有读写都在 self._lock 内完成，可在 Streamlit 的多线程脚本运行器下复用。
+    """
+
+    def __init__(self, capacity: Optional[int] = None, ttl_min: Optional[float] = None) -> None:
+        self.capacity = max(1, int(capacity if capacity is not None else max_online_users()))
+        self.ttl_min = float(ttl_min if ttl_min is not None else session_ttl_min())
+        self._sessions: Dict[str, Dict[str, Any]] = {}
+        self._lock = threading.Lock()
+
+    # ---- 内部：清退过期会话 ---- #
+    def _prune_locked(self, now: float) -> List[str]:
+        deadline = now - self.ttl_min * 60.0
+        stale = [sid for sid, meta in self._sessions.items() if float(meta.get("ts") or 0) < deadline]
+        for sid in stale:
+            self._sessions.pop(sid, None)
+        return stale
+
+    def _counts_locked(self) -> Tuple[int, int, int]:
+        """返回 (在线总数, 特邀在线数, 直通在线数)。
+
+        特权维度拆成两个标记，避免混用（沙盒实测发现非直通特邀被漏计）：
+        - vip    = 本站特邀或站长（用于展示「特邀在线 n」）；
+        - bypass = 无视普通席位上限直通（站长 / bypass_queue=True 的邀请码）。
+        非直通特邀占普通席位、但必须算进特邀展示数。
+        """
+        online = len(self._sessions)
+        vip = sum(1 for meta in self._sessions.values() if meta.get("vip"))
+        bypass = sum(1 for meta in self._sessions.values() if meta.get("bypass"))
+        return online, vip, bypass
+
+    # ---- 对外 ---- #
+    def admit(self, session_id: str, bypass: bool = False, vip: bool = False,
+              now: Optional[float] = None) -> Dict[str, Any]:
+        """登记 / 续期一个会话。返回 {admitted, online, capacity, vip_online, evicted, reason}。
+
+        bypass=True 不看普通席位上限；vip=True 只影响统计，不改变席位限制。
+        """
+        sid = str(session_id or "").strip()
+        ts = float(time.time() if now is None else now)
+        flag_vip = bool(vip or bypass)
+        if not sid:
+            return {"admitted": False, "online": 0, "capacity": self.capacity,
+                    "vip_online": 0, "evicted": [], "reason": "会话标识缺失"}
+        with self._lock:
+            evicted = self._prune_locked(ts)
+            existing = self._sessions.get(sid)
+            if existing is not None:  # 已在池中：续期（特权标记只升不降）
+                existing["ts"] = ts
+                existing["bypass"] = bool(existing.get("bypass")) or bool(bypass)
+                existing["vip"] = bool(existing.get("vip")) or flag_vip
+                online, vip_count, _ = self._counts_locked()
+                return {"admitted": True, "online": online, "capacity": self.capacity,
+                        "vip_online": vip_count, "evicted": evicted, "reason": ""}
+            normal = sum(1 for meta in self._sessions.values() if not meta.get("bypass"))
+            if bypass or normal < self.capacity:
+                self._sessions[sid] = {"ts": ts, "bypass": bool(bypass), "vip": flag_vip}
+                online, vip_count, _ = self._counts_locked()
+                return {"admitted": True, "online": online, "capacity": self.capacity,
+                        "vip_online": vip_count, "evicted": evicted, "reason": ""}
+            online, vip_count, _ = self._counts_locked()
+            return {"admitted": False, "online": online, "capacity": self.capacity,
+                    "vip_online": vip_count, "evicted": evicted, "reason": "名额已满"}
+
+    def release(self, session_id: str) -> bool:
+        """主动离开并释放名额；返回是否真的释放了一个占位。"""
+        with self._lock:
+            return self._sessions.pop(str(session_id or "").strip(), None) is not None
+
+    def status(self, now: Optional[float] = None) -> Dict[str, Any]:
+        ts = float(time.time() if now is None else now)
+        with self._lock:
+            evicted = self._prune_locked(ts)
+            online, vip, bypass = self._counts_locked()
+        # 普通席位口径 = 所有未直通会话（含非直通特邀）→ 决定是否满员
+        normal_online = online - bypass
+        return {"online": online, "capacity": self.capacity, "vip_online": vip,
+                "bypass_online": bypass, "normal_online": normal_online, "ttl_min": self.ttl_min,
+                "full": normal_online >= self.capacity, "evicted": evicted}
+
+    def clear(self) -> None:
+        with self._lock:
+            self._sessions.clear()
+
+
+_POOL_SINGLETON: Optional[OnlinePool] = None
+_POOL_SINGLETON_LOCK = threading.Lock()
+
+
+def get_online_pool() -> OnlinePool:
+    """进程级单例（threading.Lock 保护）：同一进程内所有会话共用一份名额池。"""
+    global _POOL_SINGLETON
+    with _POOL_SINGLETON_LOCK:
+        if _POOL_SINGLETON is None:
+            _POOL_SINGLETON = OnlinePool()
+        return _POOL_SINGLETON
+
+
+def reset_online_pool() -> None:
+    """测试 / 配置变更后重建单例（不暴露给前端）。"""
+    global _POOL_SINGLETON
+    with _POOL_SINGLETON_LOCK:
+        _POOL_SINGLETON = None
+
+
+# ---- PDF 重任务并发锁：非阻塞信号量，异常安全释放 ---- #
+_PDF_SEMS: Dict[int, threading.Semaphore] = {}
+_PDF_SEMS_LOCK = threading.Lock()
+
+
+def pdf_semaphore(limit: Optional[int] = None) -> threading.Semaphore:
+    """按并发上限复用进程级信号量；上限变化时重建。"""
+    cap = max(1, int(limit if limit is not None else max_concurrent_pdf()))
+    with _PDF_SEMS_LOCK:
+        sem = _PDF_SEMS.get(cap)
+        if sem is None:
+            sem = threading.Semaphore(cap)
+            _PDF_SEMS[cap] = sem
+        return sem
+
+
+@contextmanager
+def acquire_pdf_slot(limit: Optional[int] = None):
+    """非阻塞获取 PDF 解析槽位：yield True=拿到 / False=已满；无论异常与否都安全释放。"""
+    sem = pdf_semaphore(limit)
+    acquired = bool(sem.acquire(blocking=False))
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            sem.release()
+
+
+def pdf_slot_busy_message(wait_seconds: int = 10) -> str:
+    """槽位满时的人话提示（不踢出用户，只让稍后重试）。"""
+    return (f"当前有其他用户正在解析 PDF，为避免云端内存溢出，请约 {int(wait_seconds)} 秒后重试。"
+            "0-LLM 功能（精准查单篇 / 引文滚雪球 / 本地库检索）不受影响。")
+
+
+def run_in_pdf_slot(func: Any, limit: Optional[int] = None) -> Tuple[bool, Any, Any]:
+    """在 PDF 槽位内执行 func：返回 (是否拿到槽位, 返回值, 异常)。
+
+    槽位忙 → (False, None, None)；func 抛错 → (True, None, exc) 且槽位已释放；
+    正常 → (True, value, None)。异常安全：finally 一定 release。
+    """
+    with acquire_pdf_slot(limit) as acquired:
+        if not acquired:
+            return False, None, None
+        try:
+            return True, func(), None
+        except Exception as exc:  # noqa: BLE001 —— 交由调用方决定如何展示
+            return True, None, exc

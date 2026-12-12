@@ -377,7 +377,8 @@ check("app.py 真实调用组合（空 dict）不抛异常", _ensure_diag({}).no
 # J. 工程卫生 + 汇总
 # --------------------------------------------------------------------------- #
 print("\n[J] 工程卫生")
-check("cloud_guard.py ≤ 240 行（收口补丁放宽：本地可调配额）", len(Path("core/cloud_guard.py").read_text(encoding="utf-8").splitlines()) <= 240,
+check("cloud_guard.py ≤ 460 行（v2.2 追加在线名额池与 PDF 并发锁后放宽）",
+      len(Path("core/cloud_guard.py").read_text(encoding="utf-8").splitlines()) <= 460,
       str(len(Path("core/cloud_guard.py").read_text(encoding='utf-8').splitlines())))
 sql_only = all(not any(kw in Path(p).read_text(encoding="utf-8")
                        for kw in ("SELECT ", "INSERT INTO", "DELETE FROM"))
