@@ -51,6 +51,12 @@ for _proxy in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_pr
 
 TMP_DIR = Path(tempfile.mkdtemp(prefix="litfinder_v20_"))
 
+# 本机开代理时（Clash fake-ip 会把公网域名解析到 198.18.0.0/15 保留段），
+# SSRF 守卫会按设计拦截 → 「公网域名放行」类断言会假红。
+# 这两条断言要验证的是「https + 公网解析即放行」，故显式注入真实公网解析，屏蔽环境差异。
+def _public_resolver(host: str) -> List[str]:
+    return ["104.18.14.5"]
+
 # 环境快照：任何测试修改的变量最后必须恢复
 _ENV_KEYS = ["LITFINDER_CLOUD_MODE", "OWNER_PASSCODE", "LLM_API_KEY", "EMBEDDING_API_KEY",
              "EMBEDDING_API_BASE", "LLM_API_BASE", "LITFINDER_DB_PATH", "LITFINDER_CONFIG_PERSIST",
@@ -147,7 +153,12 @@ try:
     cfg_before = Path("engine_config.json").read_text(encoding="utf-8") if Path("engine_config.json").exists() else ""
     session_guest = {"guest_api_key": "sk-guest-byok-abcdef",
                      "guest_api_base": "https://api.deepseek.com/v1"}
-    auth_byok = cg.resolve_runtime_auth(session_guest)
+    _orig_resolver = cg._default_resolver
+    cg._default_resolver = _public_resolver  # 仅本断言内固定 DNS，避免代理 fake-ip 干扰
+    try:
+        auth_byok = cg.resolve_runtime_auth(session_guest)
+    finally:
+        cg._default_resolver = _orig_resolver
     env_after = {k: os.environ.get(k) for k in _ENV_KEYS}
     check("访客 BYOK role=guest_byok 且只带访客 Key",
           auth_byok.role == "guest_byok" and auth_byok.llm_api_key == "sk-guest-byok-abcdef"
@@ -175,7 +186,7 @@ rej = ["http://api.example.com/v1", "https://localhost/v1", "https://127.0.0.1/v
 for url in rej:
     ok, reason = cg.validate_public_api_base(url)
     check(f"拦截 {url[:36]!r}", not ok, reason)
-ok, reason = cg.validate_public_api_base("https://api.deepseek.com/v1")
+ok, reason = cg.validate_public_api_base("https://api.deepseek.com/v1", resolver=_public_resolver)
 check("放行 https://api.deepseek.com/v1", ok, reason)
 ok, _ = cg.validate_public_api_base("https://8.8.8.8/v1")
 check("放行公网 IPv4 字面量 8.8.8.8", ok, "")

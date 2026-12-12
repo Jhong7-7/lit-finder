@@ -22,7 +22,7 @@ import streamlit as st
 from dotenv import load_dotenv
 
 BASE = Path(__file__).resolve().parent
-BUILD_TAG = "v2.3.2"  # 侧边栏可见：每次改动递增，用于确认云端跑的是哪次构建
+BUILD_TAG = "v2.3.3"  # 侧边栏可见：每次改动递增，用于确认云端跑的是哪次构建
 sys.path.insert(0, str(BASE))
 if os.getenv("LITFINDER_SKIP_DOTENV") != "1":  # 置 1 可跳过 .env，用于模拟云端冷启动自检
     load_dotenv(BASE / ".env")
@@ -204,6 +204,30 @@ def seed_widget(key: str, default: Any) -> None:
     """先写入 session_state 再创建控件：避免 value= 与 key= 冲突告警。"""
     if key not in st.session_state:
         st.session_state[key] = default
+
+
+def clear_outline_widgets() -> None:
+    """清掉全部 os_* 控件键（章节标题 / 要点 / 倾向 / 检索词 / 锚点 / 目标数）。
+
+    v2.3.3：大纲章节编号恒为 S1..S5（见 ranker._normalise_outline），换主题重新生成时
+    键名必然重合，而 seed_widget 只在键不存在时播种 → 不清就会沿用上一主题的控件值。
+    """
+    for key in [k for k in list(st.session_state.keys()) if str(k).startswith("os_")]:
+        st.session_state.pop(key, None)
+
+
+def clear_downstream_results() -> None:
+    """清掉 M2/M3/M4 与摘要的历史结果（换种子 / 换主题时防止旧结论复活）。
+
+    pdf_uploads 故意保留：它按 paper_key 内容寻址，不会错配到别的文献。
+    """
+    for key in (
+        "snowball_result", "snowball_note",
+        "deep_extract_result", "deep_extract_note",
+        "conflict_radar", "factcheck_result",
+        "summary_report", "summary_diag",
+    ):
+        st.session_state.pop(key, None)
 
 
 def parse_keywords(text: str) -> List[str]:
@@ -1303,6 +1327,8 @@ def init_state() -> None:
     if st.session_state.get("state_ver") != APP_STATE_VERSION:
         for key in _VERSIONED_KEYS:
             st.session_state.pop(key, None)
+        # v2.3.3：os_* 是动态键，不在 _VERSIONED_KEYS 里，升级时一并清掉
+        clear_outline_widgets()
         st.session_state["state_ver"] = APP_STATE_VERSION
 
     defaults: Dict[str, object] = {
@@ -2089,6 +2115,13 @@ with tab_topic:
                     st.session_state["rows"] = []
                     st.session_state["diag"] = {}
                     st.session_state["stage"] = 2
+                    # v2.3.3：换主题必须清掉上一份大纲的控件值与下游旧结论，
+                    # 否则同名 S1..S5 键会被 seed_widget 跳过，Step 2 显示旧章节，
+                    # 且「按大纲召回」会拿旧标题/旧检索词去检索。
+                    clear_outline_widgets()
+                    clear_downstream_results()
+                    for key in ("of_ymin", "of_ymax", "of_abs"):
+                        st.session_state.pop(key, None)
                     st.rerun()
 
 req_in = st.text_area(
@@ -2174,6 +2207,9 @@ if st.button("① 生成检索计划", type="primary", key="btn_plan"):
                         "f_ymin", "f_ymax", "f_abs", "f_lang", "f_minc",
                     ):
                         st.session_state.pop(key, None)
+                    # v2.3.3：换种子同样要清大纲控件与下游旧结论（同一缺陷的另一入口）
+                    clear_outline_widgets()
+                    clear_downstream_results()
                     st.rerun()
 
 

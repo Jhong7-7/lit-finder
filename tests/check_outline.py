@@ -485,6 +485,117 @@ finally:
     rv.retrieve_by_outline = _orig_retrieve_outline
 
 # --------------------------------------------------------------------------- #
+# G. v2.3.3：同一会话换主题重新生成 → Step 2 控件与下游旧结论必须全部刷新
+# --------------------------------------------------------------------------- #
+print("\n[G] v2.3.3 换主题重新生成大纲（os_* 控件 / 下游状态不残留）")
+
+_seen_topics: List[str] = []
+_captured_plans: List[Any] = []
+
+
+async def outline_by_topic(topic, paper_type="学术综述", split_by_outline=True,
+                           target_per_section=5, llm=None):
+    """按 topic 返回不同章节：A/B 两套字段全部可区分，才能证明控件真的刷新了。"""
+    _seen_topics.append(topic)
+    tag = "B" if "脓毒症" in topic else "A"
+    secs = [
+        OutlineSection(
+            section_id=f"S{i}",
+            title=f"{tag}节{i}",
+            writing_points=f"{tag}要点{i}",
+            lit_preference="balanced" if tag == "B" else "classic_review",
+            keywords=[f"{tag}kw{i}"],
+            hyde_anchor_text=f"{tag} anchor text for section {i}",
+            target_count=4 if tag == "B" else 6,
+        )
+        for i in (1, 2, 3)
+    ]
+    return TopicOutlinePlan(topic=topic, paper_type=paper_type, split_by_outline=True,
+                            sections=secs, global_pubmed_keywords=[f"{tag}global"])
+
+
+async def capture_retrieve(plan, **kwargs):
+    """只记录真正传给召回的 plan，然后中断流程（异常由 UI 层兜底，不影响断言）。"""
+    _captured_plans.append(plan)
+    raise RuntimeError("stop-after-capture")
+
+
+_orig_outline_g = rk.generate_topic_outline
+_orig_retrieve_g = rv.retrieve_by_outline
+rk.generate_topic_outline = outline_by_topic
+rv.retrieve_by_outline = capture_retrieve
+try:
+    at2 = new_app()
+    at2.text_input(key="topic_in").input("主题A 纳米金刚石活细胞测温")
+    at2.button(key="btn_outline_plan").click().run()
+    check("A：Step2 显示 A 的章节标题",
+          str(at2.text_input(key="os_title_S1").value) == "A节1",
+          str(at2.text_input(key="os_title_S1").value))
+    check("A：文献倾向为 A 的值",
+          str(at2.selectbox(key="os_pref_S1").value) == "classic_review",
+          str(at2.selectbox(key="os_pref_S1").value))
+
+    # 预置「上一轮遗留」的下游结论与硬过滤，验证换主题时会被清掉
+    at2.session_state["conflict_radar"] = {"rows": [1], "fake": True}
+    at2.session_state["snowball_result"] = "SENTINEL_SNOW"
+    at2.session_state["factcheck_result"] = {"fake": True}
+    at2.session_state["of_ymin"] = 1999
+
+    at2.text_input(key="topic_in").input("主题B 脓毒症早期液体复苏")
+    at2.button(key="btn_outline_plan").click().run()
+    check("两次生成都被真实调用（不是靠缓存/未触发）",
+          _seen_topics == ["主题A 纳米金刚石活细胞测温", "主题B 脓毒症早期液体复苏"],
+          str(_seen_topics))
+    check("大纲对象已换成 B", at2.session_state["outline_plan"].topic == "主题B 脓毒症早期液体复苏",
+          str(at2.session_state["outline_plan"].topic))
+
+    expect = {
+        "os_title_S1": "B节1",
+        "os_points_S1": "B要点1",
+        "os_kw_S1": "Bkw1",
+        "os_hyde_S1": "B anchor text for section 1",
+    }
+    for key, want in expect.items():
+        got = str(at2.text_input(key=key).value if key != "os_points_S1" and key != "os_hyde_S1"
+                  else at2.text_area(key=key).value)
+        check(f"控件 {key} 已刷新为 B", got == want, got)
+    check("控件 os_count_S1 已刷新为 B 的 4",
+          int(at2.number_input(key="os_count_S1").value) == 4,
+          str(at2.number_input(key="os_count_S1").value))
+    check("控件 os_pref_S1 已刷新为 B 的 balanced",
+          str(at2.selectbox(key="os_pref_S1").value) == "balanced",
+          str(at2.selectbox(key="os_pref_S1").value))
+    check("S2 / S3 也同步刷新",
+          str(at2.text_input(key="os_title_S2").value) == "B节2"
+          and str(at2.text_input(key="os_title_S3").value) == "B节3",
+          f"{at2.text_input(key='os_title_S2').value} / {at2.text_input(key='os_title_S3').value}")
+
+    check("下游 conflict_radar 已清空", at2.session_state.get("conflict_radar") is None,
+          repr(at2.session_state.get("conflict_radar")))
+    check("下游 snowball_result 已清空", at2.session_state.get("snowball_result") is None,
+          repr(at2.session_state.get("snowball_result")))
+    check("下游 factcheck_result 已清空", at2.session_state.get("factcheck_result") is None,
+          repr(at2.session_state.get("factcheck_result")))
+    check("of_ymin 旧值已被清掉（不沿用上一主题年份）",
+          at2.session_state.get("of_ymin") != 1999,
+          repr(at2.session_state.get("of_ymin")))
+
+    # 关键：点「按大纲召回」时实际传给召回的章节必须是 B（而不是只改了显示）
+    at2.button(key="btn_outline_run").click().run()
+    check("召回被真实调用一次", len(_captured_plans) == 1, str(len(_captured_plans)))
+    if _captured_plans:
+        plan_sent = _captured_plans[0]
+        sent_titles = [s.title for s in plan_sent.sections]
+        sent_kw = [s.keywords for s in plan_sent.sections]
+        check("召回入参章节标题全部来自 B", sent_titles == ["B节1", "B节2", "B节3"], str(sent_titles))
+        check("召回入参检索词全部来自 B", sent_kw == [["Bkw1"], ["Bkw2"], ["Bkw3"]], str(sent_kw))
+        check("召回入参主题为 B", plan_sent.topic == "主题B 脓毒症早期液体复苏", str(plan_sent.topic))
+finally:
+    rk.generate_topic_outline = _orig_outline_g
+    rv.retrieve_by_outline = _orig_retrieve_g
+
+
+# --------------------------------------------------------------------------- #
 # 汇总
 # --------------------------------------------------------------------------- #
 failed = [name for ok, name, _ in RESULTS if not ok]
