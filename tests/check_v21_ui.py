@@ -42,7 +42,12 @@ from core.ui_theme import (
     brand_identity_card,
     get_mascot_asset,
     inject_theme_css,
+    invite_summary_card_html,
+    kv_row_html,
+    lobby_pills_html,
     meta_pills_html,
+    owner_unlocked_banner_html,
+    vip_badge_html,
 )
 
 BASE = Path(__file__).resolve().parent.parent
@@ -176,7 +181,28 @@ check("CSS 含 prefers-color-scheme 暗色块", "prefers-color-scheme: dark" in 
 check("CSS 含卡片细描边 #E8E4F3", "#E8E4F3" in css)
 check("CSS 含羊皮纸 #FDFBF7", "#FDFBF7" in css)
 check("CSS 含按钮悬停 #5846B8", "#5846B8" in css)
+check("CSS 兼容手动切换暗色 [data-theme=\"dark\"]", '[data-theme="dark"]' in css)
+check("CSS 含侧边栏长链换行", "overflow-wrap: anywhere" in css)
+check("CSS 含触控目标最小尺寸", "min-width: 34px" in css and "min-height: 36px" in css)
 check("AI_MARK 为 ✦", AI_MARK == "✦")
+
+_vb_plain = vip_badge_html("张老师", 28, 30)
+check("VIP 徽章常规口径保持兼容", "lf-vip-pill" in _vb_plain and "今日余量 28/30" in _vb_plain)
+_vb_sess = vip_badge_html("朋友圈", 47, 50, session_remaining=4, session_limit=5)
+check("VIP 徽章合并单会话余量", "今日 47/50" in _vb_sess and "本会话 4/5" in _vb_sess)
+_ob = owner_unlocked_banner_html()
+check("站长解锁金色条样式就位", "lf-owner-banner" in _ob and "站长已解锁" in _ob)
+_ic = invite_summary_card_html({
+    "label": "朋友圈", "days": 3, "daily_limit": 50, "per_session_limit": 5,
+    "bypass_queue": False, "fingerprint": "abc12345", "account_id": "acc99",
+})
+check("发码摘要卡含天数/限额/指纹/吊销ID",
+      "lf-invite-card" in _ic and "3 天有效" in _ic and "单会话 5 次" in _ic and "abc12345" in _ic and "acc99" in _ic)
+_lp = lobby_pills_html(15, 15, vip_online=2, ttl_min=10)
+check("候客厅胶囊含普通席位/特邀/让位时长",
+      "lf-lobby-pills" in _lp and "15 / 15" in _lp and "特邀在线 2" in _lp and "10 分钟" in _lp)
+_kv = kv_row_html("方法<script>", "A & B")
+check("卡片键值行自动转义 HTML", "&lt;script&gt;" in _kv and "A &amp; B" in _kv)
 
 row = SimpleNamespace(
     year=2024, journal="Journal of X", oa_pdf_url="https://example.org/a.pdf",

@@ -118,7 +118,10 @@ def render_glossary_sheet() -> None:
         st.caption("科研流程与 lit-finder 里的专有名词，一句话看懂；对应位置都有 ❓ 小按钮可即时查看。")
         for entry in all_terms():
             st.markdown(
-                f"**{entry['term']}**　—　{entry['plain']}\n\n"
-                f"<small>💡 *{entry['tip']}*</small>",
+                f'<div class="lf-glossary-item">'
+                f'<div class="lf-glossary-term">{entry["term"]}</div>'
+                f'<div class="lf-glossary-plain">{entry["plain"]}</div>'
+                f'<div class="lf-glossary-tip">💡 {entry["tip"]}</div>'
+                f"</div>",
                 unsafe_allow_html=True,
             )

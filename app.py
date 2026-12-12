@@ -83,7 +83,11 @@ from core.ui_theme import (  # noqa: E402  v2.1：星辉纸感主题 + 吉祥物
     brand_identity_card,
     get_mascot_asset,
     inject_theme_css,
+    invite_summary_card_html,
+    kv_row_html,
+    lobby_pills_html,
     meta_pills_html,
+    owner_unlocked_banner_html,
     render_mascot,
     vip_badge_html,
 )
@@ -137,8 +141,14 @@ st.set_page_config(
     page_icon=str(_favicon_path) if _favicon_path else "📚",
     layout="wide",
 )
-# 星辉纸感主题 CSS（v2.1）：浅色纸感默认，暗色模式自动切换和谐色板
-st.markdown(inject_theme_css(), unsafe_allow_html=True)
+# 星辉纸感主题 CSS（v2.1 / v2.3.4）：浅色纸感默认，自动同步系统暗色与 Streamlit 暗色主题
+_st_theme_type = None
+try:
+    _st_theme_type = getattr(getattr(st, "context", None), "theme", None)
+    _st_theme_type = getattr(_st_theme_type, "type", None) if _st_theme_type is not None else None
+except Exception:  # noqa: BLE001 - 旧版或无上下文测试回退默认浅色
+    _st_theme_type = None
+st.markdown(inject_theme_css(_st_theme_type), unsafe_allow_html=True)
 
 # 配置中心落盘位置（非敏感运行配置；已在 .gitignore 排除）
 CONFIG_FILE = BASE / "engine_config.json"
@@ -426,23 +436,24 @@ def render_cloud_lobby(pool_status: Dict[str, Any]) -> None:
     _lobby_note = str(st.session_state.get("vip_notice") or "")
     if _lobby_note:
         (st.warning if _lobby_note.startswith("⚠️") else st.info)(_lobby_note)
-    left, right = st.columns([1, 2.2])
-    with left:
-        render_mascot("empty", 150)
-    with right:
-        st.markdown("**当前云端席位已满，学士猫正抱着书在门外等你。**")
-        _normal = int(pool_status.get("normal_online", pool_status.get("online", 0)) or 0)
-        _cap = int(pool_status.get("capacity", 0) or 0)
-        _vip_on = int(pool_status.get("vip_online", 0) or 0)
-        _seat = f"普通席位 {_normal} / {_cap}"
-        if _vip_on:
-            _seat += f" ｜ 特邀在线 {_vip_on}（不占普通席位）"
+    with st.container(border=True):
+        left, right = st.columns([1, 2.3])
+        with left:
+            render_mascot("empty", 136)
+        with right:
+            st.markdown("**当前云端席位已满，学士猫正抱着书在门外等你。**")
+            _normal = int(pool_status.get("normal_online", pool_status.get("online", 0)) or 0)
+            _cap = int(pool_status.get("capacity", 0) or 0)
+            _vip_on = int(pool_status.get("vip_online", 0) or 0)
+            _ttl = float(pool_status.get("ttl_min", 10) or 10)
+            st.markdown(lobby_pills_html(_normal, _cap, _vip_on, _ttl), unsafe_allow_html=True)
+            if st.button("🔄 刷新看看有没有空位", type="primary", key="btn_lobby_refresh", width="stretch"):
+                st.rerun()
+    with st.expander("💡 关于排队与 0-LLM 免费功能说明", expanded=False):
         st.caption(
-            f"{_seat} ｜ 空位会在约 {float(pool_status.get('ttl_min', 10) or 10):.0f} 分钟无操作后自动让出。"
-            "0-LLM 功能（精准查单篇 / 引文滚雪球 / 本地库检索）不需要排队，但需要先拿到席位。"
+            f"空位会在约 {float(pool_status.get('ttl_min', 10) or 10):.0f} 分钟无操作后自动让出。"
+            "0-LLM 功能（精准查单篇 / 引文滚雪球 / 本地库检索）全程不消耗大模型额度，拿到席位后即可免费使用。"
         )
-        if st.button("🔄 刷新看看有没有空位", type="primary", key="btn_lobby_refresh", width="stretch"):
-            st.rerun()
     with st.expander("🔑 站长 / 特邀通道"):
         st.caption("站长口令或特邀邀请码都填这里；验证通过后本会话直接放行，不再占用普通席位。")
         _lobby_code = st.text_input("口令 / 邀请码", type="password", key="lobby_code_in")
@@ -573,11 +584,11 @@ def render_paper_cards(rows_shown: List[Any], display_columns: List[str], key_pr
                 if str(ext.get(col, "")).strip() and str(ext.get(col, "")) != NOT_MENTIONED
             ]
             for col, val in items[:4]:
-                st.markdown(f"<small><b>{col}</b>：{val[:120]}</small>", unsafe_allow_html=True)
+                st.markdown(kv_row_html(col, val), unsafe_allow_html=True)
             if len(items) > 4:
                 with st.expander(f"其余 {len(items) - 4} 项结论"):
                     for col, val in items[4:]:
-                        st.markdown(f"<small><b>{col}</b>：{val[:120]}</small>", unsafe_allow_html=True)
+                        st.markdown(kv_row_html(col, val), unsafe_allow_html=True)
             links: List[str] = []
             if getattr(row, "oa_pdf_url", None):
                 links.append(f"📄 [原文 PDF]({row.oa_pdf_url})")
@@ -1354,8 +1365,9 @@ def render_lookup_tab() -> None:
                     landing_url=str(cand.get("landing_url") or ""),
                     oa_pdf_url=str(cand.get("oa_pdf_url") or "") or None,
                 )
-                btn1, btn2, btn3, btn4 = st.columns(4)
-                if btn1.button("➕ 加入 Step 3 工作台", key=f"lk_add_{num}_{abs(hash(title)) % 99999}"):
+                btn1, btn2, btn3 = st.columns(3)
+                if btn1.button("➕ 加入 Step 3 工作台", key=f"lk_add_{num}_{abs(hash(title)) % 99999}",
+                               width="stretch"):
                     rows_now = list(st.session_state.get("rows") or [])
                     if any(getattr(r, "internal_id", "") == row_cls.internal_id for r in rows_now):
                         btn1.caption("已在工作台中，无需重复添加。")
@@ -1363,7 +1375,8 @@ def render_lookup_tab() -> None:
                         rows_now.append(row_cls)
                         st.session_state["rows"] = rows_now
                         btn1.success("已加入 Step 3 工作台（未精排列留空，可参与滚雪球 / 全文抽表 / 雷达 / 体检）。")
-                if btn2.button("🌱 设为种子以文找文", key=f"lk_seed_{num}_{abs(hash(title)) % 99999}"):
+                if btn2.button("🌱 设为种子以文找文", key=f"lk_seed_{num}_{abs(hash(title)) % 99999}",
+                               width="stretch"):
                     if cand.get("doi"):
                         st.session_state["seed_doi_in"] = str(cand["doi"])
                     else:
@@ -1371,15 +1384,17 @@ def render_lookup_tab() -> None:
                     st.session_state["submitted_doi"] = str(cand.get("doi") or "")
                     st.session_state["submitted_title"] = title
                     st.toast("已设为种子：切到「填 DOI/标题找相似」标签页发起相似扩搜。")
-                with btn3:
-                    st.caption("**GB/T 7714**")
-                    st.code(gbt7714_entry(row_cls, num), language=None)
-                with btn4:
-                    st.caption("**APA 7**")
-                    st.code(apa_entry(row_cls, num), language=None)
-                if st.button("🧺 加入篮子", key=f"lk_basket_{num}_{abs(hash(title)) % 99999}",
-                             help="攒进左侧篮子，最后一并导出引文或打包全文"):
+                if btn3.button("🧺 加入篮子", key=f"lk_basket_{num}_{abs(hash(title)) % 99999}",
+                               width="stretch", help="攒进左侧篮子，最后一并导出引文或打包全文"):
                     basket_add(row_cls, source="精准直查")
+                with st.expander("📎 标准引文（GB/T 7714 / APA 7）", expanded=False):
+                    cc1, cc2 = st.columns(2)
+                    with cc1:
+                        st.caption("**GB/T 7714**")
+                        st.code(gbt7714_entry(row_cls, num), language=None)
+                    with cc2:
+                        st.caption("**APA 7**")
+                        st.code(apa_entry(row_cls, num), language=None)
 
 
 def init_state() -> None:
@@ -1648,70 +1663,40 @@ with st.sidebar:
         _mode_pill = "🏠 本地全功能"
     else:
         _mode_pill = "🧪 本地 · 离线评估"
-    brand_identity_card(_mode_pill)
-    st.caption(f"构建 {BUILD_TAG}")
+    brand_identity_card(_mode_pill, build_tag=BUILD_TAG)
 
-    # ---- v2.2：特邀账户柔和徽章（称呼 + 今日余量，绝不显示任何 Key 片段） ---- #
+    # ---- v2.2 / v2.3.4：特邀账户柔和徽章（合并今日余量与单会话余量，绝不显示任何 Key 片段） ---- #
     _vip_side = _vip_account()
     if _vip_side is not None:
         _vip_live = quota_status(_vip_side.account_id, _vip_side.daily_limit)
-        st.markdown(
-            vip_badge_html(_vip_side.label, _vip_live["remaining"], _vip_live["limit"]),
-            unsafe_allow_html=True,
-        )
+        _psl_lim = int(getattr(_vip_side, "per_session_limit", 0) or 0)
+        if _psl_lim > 0:
+            _sess_live = session_quota_status(
+                _vip_side.account_id, _psl_lim, _vip_session_id()
+            )
+            _vip_html = vip_badge_html(
+                _vip_side.label,
+                _vip_live["remaining"],
+                _vip_live["limit"],
+                session_remaining=_sess_live["remaining"],
+                session_limit=_sess_live["limit"],
+            )
+        else:
+            _vip_html = vip_badge_html(
+                _vip_side.label, _vip_live["remaining"], _vip_live["limit"]
+            )
+        st.markdown(_vip_html, unsafe_allow_html=True)
         _vip_note = str(st.session_state.get("vip_notice") or "")
         if _vip_note:
             st.caption(_vip_note)
-        # v2.3.1：带单会话限额的邀请码（如朋友圈共享池）额外显示本会话余量
-        if int(getattr(_vip_side, "per_session_limit", 0) or 0) > 0:
-            _sess_live = session_quota_status(_vip_side.account_id,
-                                              _vip_side.per_session_limit, _vip_session_id())
-            st.caption(f"本会话 AI 余量 {_sess_live['remaining']}/{_sess_live['limit']}"
-                       "（0-LLM 精准直查不限次）")
     elif CLOUD_MODE and st.session_state.get("vip_notice"):
         st.caption(str(st.session_state.get("vip_notice")))
 
-    # ---- v2.0：云端模式鉴权折叠区（身份胶囊已并入品牌卡） ---- #
+    # ---- v2.0 / v2.3.4：云端模式鉴权与站长发码器（站长解锁后金色条+发码器置顶） ---- #
     if CLOUD_MODE:
-        if auth.role == "guest_free":
-            st.caption("0-LLM 功能可用：精准查单篇 / 引文滚雪球 / 本地库检索。")
-        if auth.notes:
-            for _note in auth.notes[:3]:
-                st.caption("ℹ️ " + _note)
-        with st.expander("🔑 站长 / 特邀通道"):
-            st.caption("站长填口令；特邀同学填邀请码（或直接用带 `?invite=` 的免输链接）。"
-                       "两者都只在本会话生效，且绝不显示任何服务端 Key。")
-            _code_in = st.text_input("口令 / 邀请码", type="password", key="owner_code_in")
-            if st.button("解锁", key="btn_owner_unlock", width="stretch"):
-                _vip_try_side = verify_vip_access(_code_in)
-                if _vip_try_side is not None:
-                    st.session_state["vip_account"] = _vip_try_side
-                    st.session_state["vip_notice"] = f"✦ 已通过特邀通道进入：{_vip_try_side.label}"
-                    st.rerun()
-                elif verify_owner_passcode(st.session_state, _code_in):
-                    st.success("已解锁：本次会话启用服务端 Key。")
-                    st.rerun()
-                elif st.session_state.get("owner_locked_out"):
-                    st.error("口令错误次数过多，已锁定 30 秒，请稍后再试。")
-                else:
-                    _left = 5 - int(st.session_state.get("owner_fail_count") or 0)
-                    st.error(f"口令 / 邀请码不正确（剩余 {_left} 次尝试机会）")
-        with st.expander("🧩 访客自备 API Key（BYOK）"):
-            st.caption("填入你自己的 OpenAI 兼容 Key；API Base 必须是**公网 https** 地址"
-                       "（内网 / 回环地址会被拦截）。Key 仅保存在本会话，绝不落盘。")
-            _gk_in = st.text_input("LLM API Key", type="password", key="guest_api_key")
-            _gb_in = st.text_input("LLM API Base（https）", key="guest_api_base",
-                                   placeholder="https://api.deepseek.com/v1")
-            _gek_in = st.text_input("Embedding API Key（可选，默认同上）", type="password",
-                                    key="guest_embedding_api_key")
-            _geb_in = st.text_input("Embedding API Base（可选）", key="guest_embedding_api_base")
-            _probe = str(_gb_in or "").strip()
-            if _probe:
-                _ok, _why = validate_public_api_base(_probe)
-                st.caption(("✅ api_base 校验通过" if _ok else f"❌ {_why}（将降级为免费直查模式）"))
-
         # ---- v2.3.1：站长发码器（仅站长口令解锁后可见，绝不显示任何密钥/口令） ---- #
         if st.session_state.get("owner_unlocked"):
+            st.markdown(owner_unlocked_banner_html(), unsafe_allow_html=True)
             with st.expander("🎟️ 站长发码器（4 套场景预设）"):
                 st.caption("仅站长口令解锁后出现。签出的邀请码只含「额度 + 有效期」的签名载荷，"
                            "不含任何 API Key、也不含站长口令；account_id 可用于随时吊销。")
@@ -1777,21 +1762,57 @@ with st.sidebar:
                 if _out.get("error"):
                     st.error(f"签发失败：{_out['error']}")
                 elif _out.get("token"):
-                    st.caption(f"已签发 ｜ 称呼 {_out.get('label')} ｜ {_out.get('days')} 天 ｜ "
-                               f"每日 {_out.get('daily_limit')} 次 ｜ 单会话 "
-                               f"{_out.get('per_session_limit') or '不限'} ｜ "
-                               f"指纹 {_out.get('fingerprint')}")
-                    st.caption("↓ 以下对应**上一次点击生成**时的参数；改了上面的数字请再点一次生成。")
-                    if _out.get("link"):
-                        st.caption("免输直通链接（直接发这个）")
-                        st.code(str(_out["link"]), language="text")
-                    else:
-                        st.caption("⚠️ 未填站点地址，只能发邀请码本身（记得让对方粘进「站长 / 特邀通道」）")
-                    st.caption("分享文案")
-                    st.code(str(_out.get("share_text") or _out.get("token")), language="text")
-                    st.caption(f"邀请码 ｜ account_id `{_out.get('account_id')}`（吊销用）")
-                    st.code(str(_out.get("token")), language="text")
-        st.markdown("---")
+                    st.markdown(invite_summary_card_html(_out), unsafe_allow_html=True)
+                    _t_link, _t_share, _t_tok = st.tabs(["🔗 链接", "💬 文案", "🔑 原码"])
+                    with _t_link:
+                        if _out.get("link"):
+                            st.caption("免输直通链接（复制后直接发给对方）")
+                            st.code(str(_out["link"]), language="text")
+                        else:
+                            st.caption("⚠️ 未填站点地址，请切到「🔑 原码」复制原码（让对方粘进「站长 / 特邀通道」）")
+                    with _t_share:
+                        st.caption("可直接粘贴到微信 / 朋友圈的完整文案")
+                        st.code(str(_out.get("share_text") or _out.get("token")), language="text")
+                    with _t_tok:
+                        st.caption(f"吊销用 account_id：`{_out.get('account_id')}`")
+                        st.code(str(_out.get("token")), language="text")
+
+        if auth.role == "guest_free":
+            st.caption("0-LLM 功能可用：精准查单篇 / 引文滚雪球 / 本地库检索。")
+        if auth.notes:
+            for _note in auth.notes[:3]:
+                st.caption("ℹ️ " + _note)
+        with st.expander("🔑 站长 / 特邀通道"):
+            st.caption("站长填口令；特邀同学填邀请码（或直接用带 `?invite=` 的免输链接）。"
+                       "两者都只在本会话生效，且绝不显示任何服务端 Key。")
+            _code_in = st.text_input("口令 / 邀请码", type="password", key="owner_code_in")
+            if st.button("解锁", key="btn_owner_unlock", width="stretch"):
+                _vip_try_side = verify_vip_access(_code_in)
+                if _vip_try_side is not None:
+                    st.session_state["vip_account"] = _vip_try_side
+                    st.session_state["vip_notice"] = f"✦ 已通过特邀通道进入：{_vip_try_side.label}"
+                    st.rerun()
+                elif verify_owner_passcode(st.session_state, _code_in):
+                    st.success("已解锁：本次会话启用服务端 Key。")
+                    st.rerun()
+                elif st.session_state.get("owner_locked_out"):
+                    st.error("口令错误次数过多，已锁定 30 秒，请稍后再试。")
+                else:
+                    _left = 5 - int(st.session_state.get("owner_fail_count") or 0)
+                    st.error(f"口令 / 邀请码不正确（剩余 {_left} 次尝试机会）")
+        with st.expander("🧩 访客自备 API Key（BYOK）"):
+            st.caption("填入你自己的 OpenAI 兼容 Key；API Base 必须是**公网 https** 地址"
+                       "（内网 / 回环地址会被拦截）。Key 仅保存在本会话，绝不落盘。")
+            _gk_in = st.text_input("LLM API Key", type="password", key="guest_api_key")
+            _gb_in = st.text_input("LLM API Base（https）", key="guest_api_base",
+                                   placeholder="https://api.deepseek.com/v1")
+            _gek_in = st.text_input("Embedding API Key（可选，默认同上）", type="password",
+                                    key="guest_embedding_api_key")
+            _geb_in = st.text_input("Embedding API Base（可选）", key="guest_embedding_api_base")
+            _probe = str(_gb_in or "").strip()
+            if _probe:
+                _ok, _why = validate_public_api_base(_probe)
+                st.caption(("✅ api_base 校验通过" if _ok else f"❌ {_why}（将降级为免费直查模式）"))
 
     st.markdown("---")
 
@@ -1814,133 +1835,135 @@ with st.sidebar:
             st.caption("⚠️ 已选「其他」：建议填写自定义特征；留空时按通用科研视角执行。")
     else:
         custom_features = ""
-    st.text_area("抽取列（每行一个）", key="cols_area", height=170)
-    st.caption("增删抽取列不重新请求学术 API；只补跑需要 LLM 精排的列。")
 
-    st.markdown("---")
-    st.subheader("数据源")
-    # v2.1：每个数据源/关键参数旁配可点击术语释义触发器（点击弹出，触控可用）
-    oa_r1, oa_r2 = st.columns([4, 1])
-    with oa_r1:
-        st.checkbox("OpenAlex（主力，必开）", value=True, disabled=True)
-    with oa_r2:
-        term_popover("openalex", "❓")
-    # 控件全部以 EngineConfig 为单一数据源：先播种，再由控件值回写配置
-    s2_r1, s2_r2 = st.columns([4, 1])
-    with s2_r1:
-        seed_widget("cfg_s2", bool(ec.enable_s2))
-        use_s2 = st.checkbox("Semantic Scholar 相似推荐", key="cfg_s2")
-    with s2_r2:
-        term_popover("s2", "❓")
-    pm_r1, pm_r2 = st.columns([4, 1])
-    with pm_r1:
-        seed_widget("cfg_pubmed", bool(ec.enable_pubmed))
-        use_pubmed = st.checkbox("PubMed 补充召回", key="cfg_pubmed")
-    with pm_r2:
-        term_popover("pubmed", "❓")
-    tn_r1, tn_r2 = st.columns([4, 1])
-    with tn_r1:
-        seed_widget("cfg_top_n", int(ec.top_n))
-        top_n = st.slider("精排上限 Top N", 5, 50, key="cfg_top_n", help="进入结构化表格的文献条数（安全范围 5~50）")
-    with tn_r2:
-        term_popover("top_n", "❓")
-    pg_r1, pg_r2 = st.columns([4, 1])
-    with pg_r1:
-        seed_widget("cfg_per_page", int(ec.openalex_per_page))
-        per_page = st.number_input(
-            "OpenAlex 单页条数",
-            min_value=10,
-            max_value=100,
-            step=10,
-            key="cfg_per_page",
-            help="单次请求 per-page；总数上限不变，必要时自动翻页。",
-        )
-    with pg_r2:
-        term_popover("per_page", "❓")
+    with st.expander(f"📋 抽取列设置（{len(columns)} 列）", expanded=False):
+        st.text_area("抽取列（每行一个）", key="cols_area", height=160)
+        st.caption("增删抽取列不重新请求学术 API；只补跑需要 LLM 精排的列。")
 
-    # 控件 -> 配置回写（单向同步，保证配置始终等于界面实际生效值）
-    ec.enable_s2 = bool(use_s2)
-    ec.enable_pubmed = bool(use_pubmed)
-    ec.top_n = int(top_n)
-    ec.openalex_per_page = int(per_page)
-    _cols_now = [line.strip() for line in str(st.session_state.get("cols_area", "")).splitlines() if line.strip()]
-    if _cols_now:
-        ec.extract_columns = _cols_now
-    st.caption("生效配置：" + ec.summary_line())
+    with st.expander(f"🗄️ 数据源与精排 · Top {int(ec.top_n)}", expanded=False):
+        # v2.1：每个数据源/关键参数旁配可点击术语释义触发器（点击弹出，触控可用）
+        oa_r1, oa_r2 = st.columns([4, 1])
+        with oa_r1:
+            st.checkbox("OpenAlex（主力，必开）", value=True, disabled=True)
+        with oa_r2:
+            term_popover("openalex", "❓")
+        # 控件全部以 EngineConfig 为单一数据源：先播种，再由控件值回写配置
+        s2_r1, s2_r2 = st.columns([4, 1])
+        with s2_r1:
+            seed_widget("cfg_s2", bool(ec.enable_s2))
+            use_s2 = st.checkbox("Semantic Scholar 相似推荐", key="cfg_s2")
+        with s2_r2:
+            term_popover("s2", "❓")
+        pm_r1, pm_r2 = st.columns([4, 1])
+        with pm_r1:
+            seed_widget("cfg_pubmed", bool(ec.enable_pubmed))
+            use_pubmed = st.checkbox("PubMed 补充召回", key="cfg_pubmed")
+        with pm_r2:
+            term_popover("pubmed", "❓")
+        tn_r1, tn_r2 = st.columns([4, 1])
+        with tn_r1:
+            seed_widget("cfg_top_n", int(ec.top_n))
+            top_n = st.slider("精排上限 Top N", 5, 50, key="cfg_top_n", help="进入结构化表格的文献条数（安全范围 5~50）")
+        with tn_r2:
+            term_popover("top_n", "❓")
+        pg_r1, pg_r2 = st.columns([4, 1])
+        with pg_r1:
+            seed_widget("cfg_per_page", int(ec.openalex_per_page))
+            per_page = st.number_input(
+                "OpenAlex 单页条数",
+                min_value=10,
+                max_value=100,
+                step=10,
+                key="cfg_per_page",
+                help="单次请求 per-page；总数上限不变，必要时自动翻页。",
+            )
+        with pg_r2:
+            term_popover("per_page", "❓")
 
-    st.markdown("---")
-    st.subheader(f"{AI_MARK} AI 调参")
-    st.caption(
-        "用一句话改配置：精排上限、每节篇数、数据源开关、年份/语言、抽取列增删。"
-        "改完点「应用」，改动摘要与钳位提示会显示在下方。"
-    )
-    st.text_area(
-        "调参指令",
-        key="ai_instr",
-        height=88,
-        placeholder="如：精排上限改20，关掉S2，加一列开源代码",
-    )
-    ai_col1, ai_col2 = st.columns(2)
-    with ai_col1:
-        if st.button("应用", type="primary", key="btn_ai_apply", width="stretch"):
-            if not llm_gate("AI 调参"):
-                pass  # llm_gate 已渲染解锁提示
-            elif not str(st.session_state.get("ai_instr") or "").strip():
-                st.warning("请先写一句调参指令")
-            else:
-                st.session_state["ai_pending"] = {
-                    "kind": "apply",
-                    "instruction": str(st.session_state["ai_instr"]).strip(),
-                }
-                st.rerun()
-    with ai_col2:
-        if st.button(
-            "↩️ 撤销",
-            key="btn_ai_undo",
-            width="stretch",
-            disabled=not ec_manager.can_undo(),
-            help="回退上一次通过 AI 或接口生效的配置修改。",
-        ):
-            st.session_state["ai_pending"] = {"kind": "undo"}
-            st.rerun()
+        # 控件 -> 配置回写（单向同步，保证配置始终等于界面实际生效值）
+        ec.enable_s2 = bool(use_s2)
+        ec.enable_pubmed = bool(use_pubmed)
+        ec.top_n = int(top_n)
+        ec.openalex_per_page = int(per_page)
+        _cols_now = [line.strip() for line in str(st.session_state.get("cols_area", "")).splitlines() if line.strip()]
+        if _cols_now:
+            ec.extract_columns = _cols_now
+        st.caption("生效配置：" + ec.summary_line())
 
     ai_result = st.session_state.get("ai_result")
-    if ai_result:
-        if ai_result.get("source") == "undo":
-            if ai_result.get("ok"):
-                st.info("已撤销：" + (ai_result.get("summary") or "配置已还原"))
-            else:
-                st.info(str((ai_result.get("warnings") or ["没有可撤销的修改"])[0]))
-        elif ai_result.get("ok"):
-            source = "LLM" if ai_result.get("source") == "llm" else "离线规则"
-            st.success(f"已应用（{source}）：" + (ai_result.get("summary") or "配置已更新"))
-        else:
-            st.info("本次指令没有产生变更。")
-        warnings = [w for w in (ai_result.get("warnings") or []) if w]
-        if warnings:
-            with st.expander(f"⚠️ 提示（{len(warnings)} 条）", expanded=not ai_result.get("ok")):
-                for item in warnings:
-                    st.markdown(f"- {item}")
-        st.caption("当前：" + str(ai_result.get("config_line") or ec.summary_line()))
-
-    st.markdown("---")
-    st.subheader("运行状态")
-    if cfg["llm_key"]:
-        st.success(f"LLM：{cfg['llm_model']}（{cfg['structured']}）")
-    elif CLOUD_MODE and auth.role == "guest_free":
-        st.info("🆓 免费直查模式：0-LLM 功能可用。站长口令解锁或访客自备 Key 后启用 AI 功能。")
-    else:
-        st.warning("未配置 LLM_API_KEY：当前为离线评估器（非 LLM 判定）。填 .env 后自动切换。")
-
-    if embedder.mode == "local":
-        st.info(
-            "Embedding：本地离线哈希向量。\n\n"
-            "未配置语义 Embedding：当前为本地哈希向量。可在 .env 配 EMBEDDING_API_BASE / EMBEDDING_API_KEY / EMBEDDING_MODEL 启用；"
-            "若另有兼容 embedding 服务，在 .env 中单独配置即可提升语义召回质量。"
+    with st.expander(f"{AI_MARK} AI 调参（一句话改配置）", expanded=bool(ai_result)):
+        st.markdown(f"**{AI_MARK} AI 调参**")
+        st.caption(
+            "用一句话改配置：精排上限、每节篇数、数据源开关、年份/语言、抽取列增删。"
+            "改完点「应用」，改动摘要与钳位提示会显示在下方。"
         )
-    else:
-        st.success(f"Embedding：{cfg['emb_model']} @ {cfg['emb_base']}")
-    term_popover("embedding", "❓ 语义 Embedding")
+        st.text_area(
+            "调参指令",
+            key="ai_instr",
+            height=84,
+            placeholder="如：精排上限改20，关掉S2，加一列开源代码",
+        )
+        ai_col1, ai_col2 = st.columns(2)
+        with ai_col1:
+            if st.button("应用", type="primary", key="btn_ai_apply", width="stretch"):
+                if not llm_gate("AI 调参"):
+                    pass  # llm_gate 已渲染解锁提示
+                elif not str(st.session_state.get("ai_instr") or "").strip():
+                    st.warning("请先写一句调参指令")
+                else:
+                    st.session_state["ai_pending"] = {
+                        "kind": "apply",
+                        "instruction": str(st.session_state["ai_instr"]).strip(),
+                    }
+                    st.rerun()
+        with ai_col2:
+            if st.button(
+                "↩️ 撤销",
+                key="btn_ai_undo",
+                width="stretch",
+                disabled=not ec_manager.can_undo(),
+                help="回退上一次通过 AI 或接口生效的配置修改。",
+            ):
+                st.session_state["ai_pending"] = {"kind": "undo"}
+                st.rerun()
+
+        if ai_result:
+            if ai_result.get("source") == "undo":
+                if ai_result.get("ok"):
+                    st.info("已撤销：" + (ai_result.get("summary") or "配置已还原"))
+                else:
+                    st.info(str((ai_result.get("warnings") or ["没有可撤销的修改"])[0]))
+            elif ai_result.get("ok"):
+                source = "LLM" if ai_result.get("source") == "llm" else "离线规则"
+                st.success(f"已应用（{source}）：" + (ai_result.get("summary") or "配置已更新"))
+            else:
+                st.info("本次指令没有产生变更。")
+            warnings = [w for w in (ai_result.get("warnings") or []) if w]
+            if warnings:
+                st.warning("提示：" + "；".join(str(item) for item in warnings))
+            st.caption("当前：" + str(ai_result.get("config_line") or ec.summary_line()))
+
+    _rt_brief = (
+        f"LLM {cfg['llm_model']}" if cfg["llm_key"]
+        else ("免费直查" if CLOUD_MODE and auth.role == "guest_free" else "离线评估")
+    )
+    with st.expander(f"⚡ 运行状态 · {_rt_brief}", expanded=False):
+        if cfg["llm_key"]:
+            st.success(f"LLM：{cfg['llm_model']}（{cfg['structured']}）")
+        elif CLOUD_MODE and auth.role == "guest_free":
+            st.info("🆓 免费直查模式：0-LLM 功能可用。站长口令解锁或访客自备 Key 后启用 AI 功能。")
+        else:
+            st.warning("未配置 LLM_API_KEY：当前为离线评估器（非 LLM 判定）。填 .env 后自动切换。")
+
+        if embedder.mode == "local":
+            st.info(
+                "Embedding：本地离线哈希向量。\n\n"
+                "未配置语义 Embedding：当前为本地哈希向量。可在 .env 配 EMBEDDING_API_BASE / EMBEDDING_API_KEY / EMBEDDING_MODEL 启用；"
+                "若另有兼容 embedding 服务，在 .env 中单独配置即可提升语义召回质量。"
+            )
+        else:
+            st.success(f"Embedding：{cfg['emb_model']} @ {cfg['emb_base']}")
+        term_popover("embedding", "❓ 语义 Embedding")
 
     st.markdown("---")
     # ---- v2.3.4：🧺 文献篮子（跨检索批处理；置于本地库之上） ---- #
@@ -2150,7 +2173,7 @@ with st.sidebar:
                 st.session_state["pool_released"] = True
                 st.rerun()
 
-    if st.button("重置会话"):
+    if st.button("重置会话", width="stretch"):
         for key in list(st.session_state.keys()):
             del st.session_state[key]
         st.rerun()
@@ -2184,10 +2207,12 @@ st.header("Step 1 · 种子与需求")
 tab_file, tab_lookup, tab_meta, tab_topic = st.tabs(
     ["📄 传全文找相似", "🎯 查指定单篇（0 LLM）", "🔗 填 DOI/标题找相似", "🧭 按主题/大纲找文献"]
 )
-st.caption(
-    "📥 **用种子文献扩搜相似文献**（📄 传全文 / 🔗 填 DOI·标题 / 🧭 主题大纲）：以一篇文献或一个主题为"
-    "参照，扩搜同方向的相似文献并做结构化对比；　🎯 **查指定单篇（0 LLM）**：凭 DOI / PMID / 标题"
-    "**精准查出这一篇**，全程不调用大模型，查到后可再加入工作台参与扩搜。"
+st.markdown(
+    '<div class="lf-mode-hint">'
+    '<span>📥 <strong>用种子文献扩搜相似文献</strong>（📄 传全文 / 🔗 填 DOI·标题 / 🧭 主题大纲）：以一篇文献或主题为参照，扩搜同方向的相似文献并做结构化对比</span>'
+    '<span>🎯 <strong>查指定单篇（0 LLM）</strong>：凭 DOI / PMID / 标题<strong>精准查出这一篇</strong>，全程不调用大模型，查到后可加入工作台或篮子</span>'
+    '</div>',
+    unsafe_allow_html=True,
 )
 with tab_file:
     upload = st.file_uploader(
@@ -2201,15 +2226,21 @@ with tab_file:
         if st.session_state.get("parsed_src") == "upload":
             st.session_state["parsed"] = None
             st.session_state["parsed_src"] = None
-        hm1, hm2 = st.columns([1, 3])
-        with hm1:
-            render_mascot("hero", 140)
-        with hm2:
-            st.markdown("**🎓 你好，我是 lit 学士猫！**")
-            st.caption(
-                "上传一篇样本文献（PDF / txt / md），我来帮你扩搜同方向的可借鉴文献；"
-                "不传文件也行——切到右侧标签页直接填 DOI / 标题。"
-            )
+        with st.container(border=True):
+            hm1, hm2 = st.columns([1, 3.2])
+            with hm1:
+                render_mascot("hero", 132)
+            with hm2:
+                st.markdown(
+                    '<div class="lf-hero-title">🎓 你好，我是 lit 学士猫！</div>'
+                    '<div class="lf-hero-desc">上传一篇样本文献（PDF / txt / md），我来帮你扩搜同方向的可借鉴文献并按列抽表；不传文件也行，切到上方标签页可直接填 DOI / 标题或按主题生成大纲。</div>'
+                    '<div class="lf-hero-pills">'
+                    '<span class="lf-pill lf-pill-journal">✦ 以文找文</span>'
+                    '<span class="lf-pill lf-pill-oa">🎯 0-LLM 精准直查</span>'
+                    '<span class="lf-pill lf-pill-score">🧺 文献篮子批导出</span>'
+                    '</div>',
+                    unsafe_allow_html=True,
+                )
     else:
         _up_bytes = upload.getvalue()
         _is_pdf = str(upload.name or "").lower().endswith(".pdf")
