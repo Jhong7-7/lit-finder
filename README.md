@@ -103,8 +103,11 @@ scripts/               辅助脚本
   ├─ mcp_server.py         对外 MCP 工具壳（stdio）
   ├─ eval_benchmark.py     检索质量基准（Recall@10 / P@10 / MRR / NDCG@10）
   ├─ smoke_test.py         冒烟测试
+  ├─ gen_invite.py         特邀邀请码签发（v2.2）
+  ├─ sandbox_v22.py        云端环境沙盒实测（v2.2）
+  ├─ check_cloud_boot.py   部署前云端冷启动自检
   └─ start-litfinder.cmd   Windows 一键启动
-tests/                 13 套回归自检（共 1217 项断言）
+tests/                 14 套回归自检（共 1334 项断言）
 ```
 
 ---
@@ -215,7 +218,7 @@ tests/                 13 套回归自检（共 1217 项断言）
 
 ## ✅ 自检
 
-13 套脚本共 **1217 项**断言，全部使用临时目录 / `:memory:` 与 Mock LLM，不污染本地库：
+14 套脚本共 **1334 项**断言，全部使用临时目录 / `:memory:` 与 Mock LLM，不污染本地库：
 
 ```bash
 .venv\Scripts\python.exe tests/check_fixes.py            # 44 项 基础回归
@@ -231,6 +234,13 @@ tests/                 13 套回归自检（共 1217 项断言）
 .venv\Scripts\python.exe tests/check_v161_quality.py     # 73 项 直查 / Embedding / SSRF 门禁
 .venv\Scripts\python.exe tests/check_v20_cloud.py        # 105 项 云端鉴权与配额
 .venv\Scripts\python.exe tests/check_v21_ui.py           # 101 项 UI 主题 / 吉祥物 / 术语
+.venv\Scripts\python.exe tests/check_v22_vip.py          # 117 项 特邀账户 / 名额池 / 沙盒回归
+```
+
+部署前再跑一次云端冷启动自检（不联网、不改仓库，覆盖「云端 ImportError」四类成因）：
+
+```bash
+.venv\Scripts\python.exe scripts/check_cloud_boot.py      # 50 项 依赖声明 / 符号一致 / 循环导入 / 冷启动
 ```
 
 ---

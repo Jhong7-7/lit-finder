@@ -22,7 +22,8 @@ from dotenv import load_dotenv
 
 BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
-load_dotenv(BASE / ".env")
+if os.getenv("LITFINDER_SKIP_DOTENV") != "1":  # 置 1 可跳过 .env，用于模拟云端冷启动自检
+    load_dotenv(BASE / ".env")
 
 # 避免 httpx 的 INFO 日志刷屏界面
 logging.getLogger("httpx").setLevel(logging.WARNING)
