@@ -46,6 +46,32 @@ def invite_secret() -> bytes:
     return b""
 
 
+def invite_secret_source() -> str:
+    """签名密钥来源：env（显式配置）/ derived（按 OWNER_PASSCODE 派生）/ missing（都没有）。
+
+    用于把「邀请码验签失败」定位到具体原因——云端的密钥来源与签发端不一致时，
+    光说「链接无效」会让人误以为是过期或吊销。
+    """
+    from core.cloud_guard import get_secret
+
+    if str(get_secret("LITFINDER_INVITE_SECRET") or "").strip():
+        return "env"
+    if str(get_secret("OWNER_PASSCODE") or "").strip():
+        return "derived"
+    return "missing"
+
+
+def invite_secret_hint(source: str = "") -> str:
+    """把密钥来源翻译成一句排查提示（绝不含任何密钥片段）。"""
+    source = source or invite_secret_source()
+    return {
+        "env": "本端已配置 LITFINDER_INVITE_SECRET，但与签发端不一致（两端必须完全一致）",
+        "derived": "本端未配置 LITFINDER_INVITE_SECRET，当前按 OWNER_PASSCODE 派生密钥，"
+                   "与签发端不一致",
+        "missing": "本端既无 LITFINDER_INVITE_SECRET 也无 OWNER_PASSCODE，无法验签",
+    }.get(source, "签名密钥状态未知")
+
+
 # --------------------------------------------------------------------------- #
 # base64url / 签名
 # --------------------------------------------------------------------------- #

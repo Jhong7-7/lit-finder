@@ -77,6 +77,10 @@ def main() -> int:
 
     base = str(args.base_url or "").strip().rstrip("/")
     link = f"{base}/?invite={token}" if base else ""
+    src_text = {
+        "env": "显式 LITFINDER_INVITE_SECRET（云端必须配同一串）",
+        "derived": "由 OWNER_PASSCODE 派生（! 云端若另配了 LITFINDER_INVITE_SECRET 会验签失败）",
+    }.get(vip_auth.invite_secret_source(), "未知")
 
     print("=" * 66)
     print("  lit-finder 特邀邀请码已签发")
@@ -86,6 +90,7 @@ def main() -> int:
     print(f"有效期      : {args.days} 天（至 {time_text(account.expires_at)}）")
     print(f"每日额度    : {account.daily_limit} 次模型调用（缓存命中与 0-LLM 直查不扣次）")
     print(f"直通排队    : {'是（无视在线上限）' if account.bypass_queue else '否'}")
+    print(f"签发密钥    : {src_text}")
     print("-" * 66)
     print(f"邀请码      : {token}")
     if link:

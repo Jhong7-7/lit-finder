@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -21,6 +22,7 @@ import streamlit as st
 from dotenv import load_dotenv
 
 BASE = Path(__file__).resolve().parent
+BUILD_TAG = "v2.2.1"  # 侧边栏可见：每次改动递增，用于确认云端跑的是哪次构建
 sys.path.insert(0, str(BASE))
 if os.getenv("LITFINDER_SKIP_DOTENV") != "1":  # 置 1 可跳过 .env，用于模拟云端冷启动自检
     load_dotenv(BASE / ".env")
@@ -63,6 +65,7 @@ from core.cloud_guard import (  # noqa: E402  v2.0：云端双模式鉴权与配
 from core.vip_auth import (  # noqa: E402  v2.2：特邀账户 / 邀请码 / 每日配额
     QuotaLLM,
     VipAccount,
+    invite_secret_hint,
     quota_message,
     quota_status,
     verify_vip_access,
@@ -1481,7 +1484,11 @@ if CLOUD_MODE:
                 st.session_state["vip_account"] = _acct_link
                 st.session_state["vip_notice"] = f"✦ 已通过邀请链接进入：{_acct_link.label}"
             else:
-                st.session_state["vip_notice"] = "⚠️ 邀请链接无效 / 已过期 / 已吊销，可改用站长口令或自备 Key。"
+                _fp = hashlib.sha256(_invite_in_url.encode("utf-8")).hexdigest()[:8]
+                st.session_state["vip_notice"] = (
+                    f"⚠️ 邀请链接无效 / 已过期 / 已吊销（码指纹 {_fp}）："
+                    f"{invite_secret_hint()}。可改用站长口令或自备 Key。"
+                )
         try:  # 无论成功失败都抹掉 URL 里的码，避免被截图或转发复用
             del st.query_params["invite"]
         except Exception:  # noqa: BLE001
@@ -1535,6 +1542,7 @@ with st.sidebar:
     else:
         _mode_pill = "🧪 本地 · 离线评估"
     brand_identity_card(_mode_pill)
+    st.caption(f"构建 {BUILD_TAG}")
 
     # ---- v2.2：特邀账户柔和徽章（称呼 + 今日余量，绝不显示任何 Key 片段） ---- #
     _vip_side = _vip_account()
