@@ -2462,13 +2462,22 @@ if st.session_state["stage"] >= 2 and st.session_state.get("plan") is not None:
     # v2.0：进阶口径与硬过滤整体收进折叠面板，降低 Step 2 视觉负担（读写逻辑不变）
     plan_dirs = list(_plan_get(plan, "reference_directions", []) or [])
     with st.expander("⚙️ 进阶口径与硬过滤（可选，默认不限）", expanded=bool(plan_dirs)):
-        c1, c2, c3, c4, c5 = st.columns(5)
-        with c1:
-            seed_widget("f_ymin", int(ec.year_min or 0))
-            f_ymin = st.number_input("年份下限(0=不限)", min_value=0, max_value=2030, step=1, key="f_ymin")
-        with c2:
-            seed_widget("f_ymax", int(ec.year_max or 0))
-            f_ymax = st.number_input("年份上限(0=不限)", min_value=0, max_value=2030, step=1, key="f_ymax")
+        c_year, c3, c4, c5 = st.columns([2.2, 1, 1.2, 1])
+        with c_year:
+            st.caption("文献年份（0 = 不限）")
+            y1, y2 = st.columns(2)
+            with y1:
+                seed_widget("f_ymin", int(ec.year_min or 0))
+                f_ymin = st.number_input(
+                    "从哪年开始", min_value=0, max_value=2030, step=1, key="f_ymin",
+                    help="最早从哪一年开始检索（0 = 不限）",
+                )
+            with y2:
+                seed_widget("f_ymax", int(ec.year_max or 0))
+                f_ymax = st.number_input(
+                    "最晚哪年发布", min_value=0, max_value=2030, step=1, key="f_ymax",
+                    help="最晚到哪一年发布为止（0 = 不限）",
+                )
         with c3:
             seed_widget("f_abs", bool(ec.require_abstract))
             f_abs = st.checkbox("必须有摘要", key="f_abs")
@@ -3094,17 +3103,22 @@ with tab_topic:  # v2.0：大纲区块收进「按主题/大纲找文献」标�
                     st.session_state["outline_draft"] = draft
                     st.rerun()
             with filter_col:
-                oc1, oc2, oc3 = st.columns(3)
-                with oc1:
-                    seed_widget("of_ymin", int(ec.year_min or 0))
-                    of_ymin = st.number_input(
-                        "年份下限(0=不限)", min_value=0, max_value=2030, step=1, key="of_ymin"
-                    )
-                with oc2:
-                    seed_widget("of_ymax", int(ec.year_max or 0))
-                    of_ymax = st.number_input(
-                        "年份上限(0=不限)", min_value=0, max_value=2030, step=1, key="of_ymax"
-                    )
+                oc_year, oc3 = st.columns([2.2, 1])
+                with oc_year:
+                    st.caption("文献年份（0 = 不限）")
+                    oy1, oy2 = st.columns(2)
+                    with oy1:
+                        seed_widget("of_ymin", int(ec.year_min or 0))
+                        of_ymin = st.number_input(
+                            "从哪年开始", min_value=0, max_value=2030, step=1, key="of_ymin",
+                            help="最早从哪一年开始检索（0 = 不限）",
+                        )
+                    with oy2:
+                        seed_widget("of_ymax", int(ec.year_max or 0))
+                        of_ymax = st.number_input(
+                            "最晚哪年发布", min_value=0, max_value=2030, step=1, key="of_ymax",
+                            help="最晚到哪一年发布为止（0 = 不限）",
+                        )
                 with oc3:
                     seed_widget("of_abs", bool(ec.require_abstract))
                     of_abs = st.checkbox("必须有摘要", key="of_abs")
