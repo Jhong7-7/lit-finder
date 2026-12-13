@@ -129,7 +129,8 @@ try:
     check("云端未解锁 role=guest_free 且绝不暴露服务端 Key",
           auth_free.role == "guest_free" and auth_free.llm_api_key == ""
           and auth_free.embedding_api_key == "", auth_free.role)
-    check("guest_free 备注声明拦截付费 LLM", any("拦截" in n for n in auth_free.notes), "")
+    check("guest_free 备注说明免费范围与 AI 条件",
+          any("免费" in n and "AI 分析需" in n for n in auth_free.notes), "")
 
     session: Dict[str, Any] = {}
     for wrong in ("wrong-1", "wrong-2", "wrong-3", "wrong-4", "wrong-5"):
@@ -538,13 +539,16 @@ check("系统提示词保真术语（OR/95% CI/p/基因/缩写）",
       all(k in TRANSLATE_SYSTEM for k in ("OR", "95% CI", "p 值", "V600E", "缩写")), "")
 
 _app_txt = Path("app.py").read_text(encoding="utf-8")
-check("Step 1 标签文案已更新为收口版",
-      all(k in _app_txt for k in ("📄 传全文找相似", "🎯 查指定单篇（0 LLM）",
-                                  "🔗 填 DOI/标题找相似", "🧭 按主题/大纲找文献")), "")
-check("标签栏下有扩搜 vs 精准直查的区分说明",
-      "扩搜同方向的相似文献" in _app_txt and "精准查出这一篇" in _app_txt, "")
+check("Step 1 标签覆盖上传、免费直查、DOI 扩搜、主题检索",
+      all(k in _app_txt for k in ("📄 上传找相似", "🎯 免费查单篇",
+                                  "🔗 DOI / 标题找相似", "🧭 按主题找文献")), "")
+from core.guide import guide_sections
+
+_lookup_help = guide_sections("lookup", {}, free=True)["start"]
+check("学士猫说明追引和批量导出两条路径",
+      any("追踪引用" in answer and "导出" in answer for _, answer in _lookup_help["questions"]), "")
 check("直查区有纯净 DOI 输入建议（含示例 DOI 与前缀警示）",
-      "10.1080/22221751.2024.2302837" in _app_txt and "EMI 2024" in _app_txt, "")
+      "10.1080/22221751.2024.2302837" in _app_txt and "去掉编号和备注" in _app_txt, "")
 check("视角预设含「其他（自定义视角）」且条件展开自定义输入",
       "其他（自定义视角）" in Path("core/schemas.py").read_text(encoding="utf-8")
       and 'preset"] == "other"' in _app_txt.replace("st.session_state[", "")

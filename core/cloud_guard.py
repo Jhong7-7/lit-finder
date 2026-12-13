@@ -258,7 +258,7 @@ def resolve_runtime_auth(session_state: Dict[str, Any]) -> RuntimeAuth:
     if (session_state.get("owner_unlocked") or _vip_view(session_state) is not None
             or str(session_state.get("guest_api_key") or "").strip()):
         return _server_auth(auth, session_state)
-    auth.notes.append("云端免 Key 模式：0-LLM 功能可用，付费 LLM 调用被拦截")
+    auth.notes.append("可免费查论文、追踪引用和导出引文。AI 分析需邀请码或自己的 API Key。")
     return auth
 
 

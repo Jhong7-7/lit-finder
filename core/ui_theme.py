@@ -576,19 +576,7 @@ def inject_theme_css(theme_type: Optional[str] = None) -> str:
 }}
 .lf-lobby-pills {{ display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 12px; }}
 
-/* ---- 主区导引条 / 欢迎卡 / 文献键值行 / 术语词条 ---- */
-.lf-mode-hint {{
-  display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center;
-  margin: 2px 0 12px; padding: 8px 12px;
-  background: var(--lf-bg2); border: 1px solid var(--lf-border);
-  border-radius: 10px; font-size: 12.5px; color: var(--lf-muted); line-height: 1.55;
-}}
-.lf-mode-hint strong {{ color: var(--lf-text); }}
-
-.lf-hero-title {{ font-size: 16px; font-weight: 700; color: var(--lf-text); margin-bottom: 4px; }}
-.lf-hero-desc {{ font-size: 13px; color: var(--lf-muted); line-height: 1.6; margin-bottom: 8px; }}
-.lf-hero-pills {{ display: flex; flex-wrap: wrap; gap: 6px; }}
-
+/* ---- 文献键值行 / 术语词条 ---- */
 .lf-kv-row {{
   display: flex; gap: 8px; align-items: baseline;
   padding: 3px 0; font-size: 12.5px; line-height: 1.5;

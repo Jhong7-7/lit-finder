@@ -11,7 +11,7 @@ C. 术语词典：首批 11 词条齐全、term/plain/tip 三段非空、get_ter
 D. 主题与渲染辅助：inject_theme_css 关键色值/暗色块/AI 标识、
    meta_pills_html 胶囊组装（年份/期刊/OA/高相关/被引）、brand_identity_card
    头像缺失降级
-E. UI 渲染级冒烟（AppTest）：品牌身份卡、hero 空态吉祥物、术语速查表入口、
+E. UI 渲染级冒烟（AppTest）：品牌身份卡、悬浮学士猫、术语速查表入口、
    主题 CSS 注入、favicon 生效，0 异常
 
 用法：cd <仓库根目录> && ./.venv/Scripts/python.exe tests/check_v21_ui.py
@@ -27,6 +27,7 @@ for _p in (str(ROOT), str(ROOT / "scripts")):
     if _p not in _sys.path:
         _sys.path.insert(0, _p)
 
+import json
 import sys
 import tempfile
 from pathlib import Path
@@ -232,7 +233,13 @@ all_html = "\n".join(str(e.value) for e in at.markdown)
 check("品牌身份卡已渲染", "lf-brand" in all_html and "lit-finder" in all_html)
 check("运行模式胶囊已渲染", "lf-pill-mode" in all_html)
 check("主题 CSS 已注入", "lf-pill" in all_html and "lf-translate-box" in all_html)
-check("hero 吉祥物空态已渲染", "lit 学士猫" in all_html)
+guides = [el for el in at.get("bidi_component") if el.key == "lf_guide"]
+check("学士猫仅挂载一次，上传区无正文插图", len(guides) == 1 and not at.get("imgs"))
+if guides:
+    payload = json.loads(guides[0].proto.json)
+    check("上传页提供扫描件说明及小尺寸插画",
+          "扫描版" in str(payload["sections"]["start"]["questions"])
+          and payload["image"].startswith("data:image/webp") and len(payload["image"]) < 60000)
 check("术语速查表入口存在", "✦ 术语速查表" in "\n".join(
     str(e.label) for e in at.expander) or "术语速查表" in all_html or
     any("术语速查表" in str(getattr(e, "label", "")) for e in at.expander))

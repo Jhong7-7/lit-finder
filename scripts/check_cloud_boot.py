@@ -35,9 +35,11 @@ PKG_ALIAS = {
     "jwt": "pyjwt",
 }
 # 仅本地开发/预处理使用，云端运行不需要的包
-DEV_ONLY = {"PIL", "matplotlib", "pytest", "mypy", "ruff"}
+DEV_ONLY = {"matplotlib", "pytest", "mypy", "ruff"}
 LOCAL_ROOTS = {"core", "app", "scripts", "tests"}
 ASSETS = [
+    "assets/guide.js",
+    "assets/guide.css",
     "assets/favicon.png",
     "assets/mascot_avatar.png",
     "assets/mascot_hero.webp",

@@ -393,7 +393,6 @@ check("接线在线名额池", "get_online_pool()" in app_src and "admit(" in ap
 check("接线 PDF 槽位", "run_in_pdf_slot(" in app_src and "acquire_pdf_slot" not in app_src)
 check("读取并清理 URL 邀请参数", 'st.query_params.get("invite")' in app_src and 'del st.query_params["invite"]' in app_src)
 check("候客厅函数存在", "def render_cloud_lobby" in app_src and "云端排队候客厅" in app_src)
-check("候客厅用 empty 吉祥物", 'render_mascot("empty"' in app_src)
 check("满员后立即阻断", "st.stop()" in app_src)
 check("VIP 徽章接入", "vip_badge_html(" in app_src)
 check("口令框兼容特邀码", "站长 / 特邀通道" in app_src)
@@ -427,6 +426,9 @@ _occupy = cg.get_online_pool().admit("someone-else-session")
 check("预备：池已被占用", _occupy["admitted"], str(_occupy))
 at_full = AppTest.from_file(str(BASE / "app.py"), default_timeout=180).run()
 check("满员时进入候客厅", any("云端排队候客厅" in str(m.value) for m in at_full.markdown))
+check("满员时学士猫提供排队帮助",
+      any("空位" in json.loads(el.proto.json)["sections"]["start"]["intro"]
+          for el in at_full.get("bidi_component") if el.key == "lf_guide"))
 check("候客厅 0 异常", len(at_full.exception) == 0,
       at_full.exception[0].message[:160] if at_full.exception else "")
 check("候客厅可见刷新按钮", any("刷新看看有没有空位" in str(b.label) for b in at_full.button))

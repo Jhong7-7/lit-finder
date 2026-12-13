@@ -22,7 +22,11 @@ import streamlit as st
 from dotenv import load_dotenv
 
 BASE = Path(__file__).resolve().parent
-BUILD_TAG = "v2.3.4"  # 侧边栏可见：每次改动递增，用于确认云端跑的是哪次构建
+BUILD_TAG = "v2.3.6"  # 侧边栏可见：每次改动递增，用于确认云端跑的是哪次构建
+TAB_FILE = "📄 上传找相似"
+TAB_LOOKUP = "🎯 免费查单篇"
+TAB_META = "🔗 DOI / 标题找相似"
+TAB_TOPIC = "🧭 按主题找文献"
 sys.path.insert(0, str(BASE))
 if os.getenv("LITFINDER_SKIP_DOTENV") != "1":  # 置 1 可跳过 .env，用于模拟云端冷启动自检
     load_dotenv(BASE / ".env")
@@ -78,6 +82,7 @@ from core.vip_auth import (  # noqa: E402  v2.2：特邀账户 / 邀请码 / 每
 from core import analyzer as academic  # noqa: E402  模块级引用：便于单测替换雷达/体检入口
 from core.translate import translate_academic  # noqa: E402  v2.0：按需学术翻译（缓存复用）
 from core.glossary import render_glossary_sheet, term_popover  # noqa: E402  v2.1：可点术语释义
+from core.guide import render_guide  # noqa: E402
 import importlib as _importlib  # noqa: E402
 import core.ui_theme as _ui_theme_mod  # noqa: E402
 if not hasattr(_ui_theme_mod, "invite_summary_card_html"):
@@ -92,7 +97,6 @@ from core.ui_theme import (  # noqa: E402  v2.1：星辉纸感主题 + 吉祥物
     lobby_pills_html,
     meta_pills_html,
     owner_unlocked_banner_html,
-    render_mascot,
     vip_badge_html,
 )
 from core.parser import ParsedDocument, parse_document  # noqa: E402
@@ -160,13 +164,14 @@ CONFIG_FILE = BASE / "engine_config.json"
 # 会话状态版本：改动 SearchPlan / ResultRow 结构时必须 +1，
 # 否则旧会话里的旧类实例会让新代码直接抛 AttributeError。
 APP_STATE_VERSION = "2026-12-11.12"
+PLAN_INPUTS = ("plan_query", "plan_anchor", "plan_ignore", "plan_hyde",
+               "f_ymin", "f_ymax", "f_abs", "f_lang", "f_minc")
 # 版本不一致时需要丢弃的状态键（含控件键，避免旧输入串到新流程）
 _VERSIONED_KEYS = (
     "plan", "bundle", "ranking", "rows", "eval_cache", "feedback", "last_counts",
     "diag", "parsed", "parsed_src", "eval_columns", "rerank_notice",
     "submitted_doi", "submitted_title", "submitted_req", "stage",
-    "plan_query", "plan_anchor", "plan_ignore", "plan_hyde",
-    "f_ymin", "f_ymax", "f_abs", "f_lang", "f_minc",
+    *PLAN_INPUTS, "seed_draft",
     "summary_report", "summary_diag",
     "mode", "outline_plan", "outline_draft", "outline_rows", "outline_bundle",
     "outline_diag", "outline_counts", "topic_in", "paper_type_in", "split_in", "target_in",
@@ -181,7 +186,7 @@ _VERSIONED_KEYS = (
     # M4：共识/冲突雷达与草稿引文体检
     "conflict_radar", "factcheck_result", "draft_seed", "draft_outline",
     # v1.6.1：精准查单篇
-    "lookup_result", "lookup_note",
+    "lookup_result", "lookup_note", "lookup_rows", "lookup_analysis", "draft_lookup",
     # v2.3.4：跨检索文献篮子（会话级选择，仅「清空篮子」/「重置会话」才清）
     "paper_basket", "basket_zip", "basket_bundle", "basket_style",
 )
@@ -441,23 +446,14 @@ def render_cloud_lobby(pool_status: Dict[str, Any]) -> None:
     if _lobby_note:
         (st.warning if _lobby_note.startswith("⚠️") else st.info)(_lobby_note)
     with st.container(border=True):
-        left, right = st.columns([1, 2.3])
-        with left:
-            render_mascot("empty", 136)
-        with right:
-            st.markdown("**当前云端席位已满，学士猫正抱着书在门外等你。**")
-            _normal = int(pool_status.get("normal_online", pool_status.get("online", 0)) or 0)
-            _cap = int(pool_status.get("capacity", 0) or 0)
-            _vip_on = int(pool_status.get("vip_online", 0) or 0)
-            _ttl = float(pool_status.get("ttl_min", 10) or 10)
-            st.markdown(lobby_pills_html(_normal, _cap, _vip_on, _ttl), unsafe_allow_html=True)
-            if st.button("🔄 刷新看看有没有空位", type="primary", key="btn_lobby_refresh", width="stretch"):
-                st.rerun()
-    with st.expander("💡 关于排队与 0-LLM 免费功能说明", expanded=False):
-        st.caption(
-            f"空位会在约 {float(pool_status.get('ttl_min', 10) or 10):.0f} 分钟无操作后自动让出。"
-            "0-LLM 功能（精准查单篇 / 引文滚雪球 / 本地库检索）全程不消耗大模型额度，拿到席位后即可免费使用。"
-        )
+        st.markdown("**当前云端席位已满，请稍后刷新。**")
+        _normal = int(pool_status.get("normal_online", pool_status.get("online", 0)) or 0)
+        _cap = int(pool_status.get("capacity", 0) or 0)
+        _vip_on = int(pool_status.get("vip_online", 0) or 0)
+        _ttl = float(pool_status.get("ttl_min", 10) or 10)
+        st.markdown(lobby_pills_html(_normal, _cap, _vip_on, _ttl), unsafe_allow_html=True)
+        if st.button("🔄 刷新看看有没有空位", type="primary", key="btn_lobby_refresh", width="stretch"):
+            st.rerun()
     with st.expander("🔑 站长 / 特邀通道"):
         st.caption("站长口令或特邀邀请码都填这里；验证通过后本会话直接放行，不再占用普通席位。")
         _lobby_code = st.text_input("口令 / 邀请码", type="password", key="lobby_code_in")
@@ -786,22 +782,25 @@ def render_snowball_papers(papers: List[Any], empty_tip: str, scope: str = "snow
         st.markdown("")
 
 
+def analysis_state(key_prefix: str) -> Any:
+    """直查工作台与已排序的检索结果可以同时存在，分析结果分别保存。"""
+    if key_prefix == "lookup":
+        return st.session_state.setdefault("lookup_analysis", {})
+    return st.session_state
+
+
 def render_snowball_block(rows: List[Any], selected_ids: Optional[set], key_prefix: str) -> None:
     """Step 3 的零成本滚雪球操作区：结果存 session_state，不随页面交互丢失。"""
-    st.markdown("---")
-    st.subheader("🕸️ 零成本引文滚雪球")
-    sb1, sb2 = st.columns([1, 4])
-    with sb1:
-        render_mascot("search", 110)
-    with sb2:
-        st.caption("纯算法 + OpenAlex 免费接口：后向捞共被引经典，前向追最新施引。全链路 0 次大模型调用。")
-        term_popover("snowball", "❓ 引文滚雪球 / 共被引")
+    state = analysis_state(key_prefix)
+    if key_prefix != "lookup":
+        st.markdown("---")
+        st.subheader("🕸️ 引文滚雪球", anchor=f"lf-snow-{key_prefix}")
     picked = [r for r in rows if getattr(r, "internal_id", "") in (selected_ids or set())]
     auto_pick = not picked
-    seeds_source = list(rows)[:5] if auto_pick else picked[:10]
+    seeds_source = list(rows)[:5] if auto_pick else picked[:citation_graph.MAX_SEEDS]
     clicked = st.button(
-        "🕸️ 零成本引文滚雪球（挖共被引经典 & 最新追踪）",
-        key=f"btn_snowball_{key_prefix}", width="stretch",
+        f"🕸️ 查参考文献和后续引用（{len(seeds_source)} 篇 · 免费）",
+        key=f"btn_snowball_{key_prefix}", width="stretch", type="primary",
         help="以勾选的文献为种子（最多 10 篇）；未勾选时自动取当前结果 Top 5。不调用任何大模型。",
     )
     if clicked:
@@ -814,26 +813,26 @@ def render_snowball_block(rows: List[Any], selected_ids: Optional[set], key_pref
                 with st.spinner("沿引文网络滚动（0 次 LLM 调用）…"):
                     result = asyncio.run(citation_graph.run_citation_snowball(seeds, storage=storage))
             except Exception as exc:  # noqa: BLE001 - UI 层兜底，失败不污染旧结果
-                st.session_state["snowball_result"] = None
-                st.session_state["snowball_note"] = ""
+                state["snowball_result"] = None
+                state["snowball_note"] = ""
                 st.error(f"滚雪球失败：{type(exc).__name__}: {exc}")
             else:
-                st.session_state["snowball_result"] = result
-                st.session_state["snowball_note"] = (
+                state["snowball_result"] = result
+                state["snowball_note"] = (
                     f"未勾选文献，已自动取当前结果 Top {len(seeds_source)} 作为种子。"
                     if auto_pick else f"以勾选的 {len(seeds_source)} 篇为种子。")
                 st.rerun()
 
-    result = st.session_state.get("snowball_result")
+    result = state.get("snowball_result")
     if result is None:
         return
-    note = str(st.session_state.get("snowball_note") or "")
+    note = str(state.get("snowball_note") or "")
     if note:
         st.caption(note)
     st.caption(snowball_caption(result))
     for warning in (getattr(result, "diagnostics", {}) or {}).get("warnings") or []:
         st.warning(str(warning))
-    tab_back, tab_fwd = st.tabs(["🏛️ 共被引经典（后向参考）", "🚀 最新前沿（前向施引）"])
+    tab_back, tab_fwd = st.tabs(["🏛️ 参考文献 · 共被引经典", "🚀 后续引用 · 最新前沿"])
     with tab_back:
         render_snowball_papers(result.backward_papers,
                                "没有挖到共被引文献：种子可能缺少 references 或全被过滤。",
@@ -863,17 +862,10 @@ def _row_paper_payload(row: Any) -> Dict[str, Any]:
 
 def render_deep_extract_block(rows: List[Any], selected_ids: Optional[set], key_prefix: str) -> None:
     """M3：全文深度抽表 + 句级溯源。本地解析/路由 0 LLM，仅最后一跳按需抽表。"""
+    state = analysis_state(key_prefix)
     st.markdown("---")
-    st.subheader("🔬 全文深度抽表与句级溯源")
-    de1, de2 = st.columns([1, 4])
-    with de1:
-        render_mascot("reading", 110)
-    with de2:
-        st.caption(
-            "PDF 解析、表格还原与证据路由全部在本地完成（0 次模型调用）；只有最后一步抽表按需调用 1 次，"
-            "且每条结论都附带可回查 SQLite 原文的坐标（如 p4#2 / T1）。"
-        )
-        term_popover("provenance", "❓ 句级溯源")
+    st.subheader("🔬 全文深度抽表与句级溯源", anchor=f"lf-evidence-{key_prefix}")
+    st.caption("抽表会调用 AI。结果附原文坐标，引用前请核对。")
     picked = [r for r in rows if getattr(r, "internal_id", "") in (selected_ids or set())]
     auto_pick = not picked
     target_rows = (list(rows)[:5] if auto_pick else picked)[:5]
@@ -896,9 +888,10 @@ def render_deep_extract_block(rows: List[Any], selected_ids: Optional[set], key_
                        f"会话 ≤ {_cq['max_files']:.0f} 份且累计 ≤ {_cq['max_total_mb']:.0f}MB"
                        "（任何输入都无法调大）。")
         else:
-            seed_widget("local_pdf_max_mb", 50.0)
+            limit_key = "lookup_pdf_max_mb" if key_prefix == "lookup" else "local_pdf_max_mb"
+            seed_widget(limit_key, 50.0)
             _local_max = float(st.slider("本地单份 PDF 上限（MB）", 5.0, 50.0, step=5.0,
-                                         key="local_pdf_max_mb",
+                                         key=limit_key,
                                          help="本地模式可在 5~50MB 间调节；会话累计上限固定 50MB，"
                                               "超出按 FIFO 自动淘汰最早上传的文件。"))
         upload = st.file_uploader("上传 PDF（仅本次会话使用，解析入库后临时文件即删）",
@@ -941,7 +934,7 @@ def render_deep_extract_block(rows: List[Any], selected_ids: Optional[set], key_
         help="本地解析 PDF → 混合证据路由 → 一次模型抽表 → 坐标回查原文；未勾选时自动取 Top 5。",
     )
     if clicked:
-        cols = [str(c) for c in (st.session_state.get("eval_columns") or columns) if str(c).strip()]
+        cols = [str(c) for c in (state.get("eval_columns") or columns) if str(c).strip()]
         if not llm_gate("全文深度抽表与句级溯源"):
             cols = []
         if not cols:
@@ -962,21 +955,20 @@ def render_deep_extract_block(rows: List[Any], selected_ids: Optional[set], key_
             if not _slot_ok:
                 st.warning("⏳ " + pdf_slot_busy_message())
             elif _slot_exc is not None:  # UI 兜底，失败不污染旧结果
-                st.session_state["deep_extract_result"] = None
-                st.session_state["deep_extract_note"] = ""
+                state["deep_extract_result"] = None
+                state["deep_extract_note"] = ""
                 st.error(f"深度抽表失败：{type(_slot_exc).__name__}: {_slot_exc}")
             else:
-                st.session_state["deep_extract_result"] = {"papers": result, "diag": diag,
-                                                           "auto": auto_pick}
-                st.session_state["deep_extract_note"] = (
+                state["deep_extract_result"] = {"papers": result, "diag": diag, "auto": auto_pick}
+                state["deep_extract_note"] = (
                     f"未勾选文献，已自动取当前结果 Top {len(target_rows)}。" if auto_pick
                     else f"以勾选的 {len(target_rows)} 篇为目标。")
                 st.rerun()
 
-    payload = st.session_state.get("deep_extract_result")
+    payload = state.get("deep_extract_result")
     if not payload:
         return
-    note = str(st.session_state.get("deep_extract_note") or "")
+    note = str(state.get("deep_extract_note") or "")
     if note:
         st.caption(note)
     diag_out = payload.get("diag") or {}
@@ -1058,15 +1050,10 @@ def _ref_labels(papers: Dict[int, Dict[str, Any]], nums: List[int]) -> str:
 
 def render_conflict_radar_block(rows: List[Any], selected_ids: Optional[set], key_prefix: str) -> None:
     """M4 功能 A：共识/冲突雷达。证据压缩与编号回填全在本地，仅 1 次合并模型调用。"""
+    state = analysis_state(key_prefix)
     st.markdown("---")
-    st.subheader(f"{AI_MARK} ⚖️ 学术共识与冲突雷达")
-    cr1, cr2 = st.columns([1, 4])
-    with cr1:
-        render_mascot("idea", 110)
-    with cr2:
-        st.caption("每篇只送 ≤150 词核心结论，合并为 1 次模型分析；模型只给局部编号，"
-                   "标题 / 年份 / DOI 由代码回填，越界编号（如 [99]）直接过滤，同输入二次 0 Token。")
-        term_popover("radar", "❓ 共识 / 冲突雷达")
+    st.subheader(f"{AI_MARK} ⚖️ 学术共识与冲突雷达", anchor=f"lf-radar-{key_prefix}")
+    st.caption("将所选论文的核心结论合并为一次 AI 分析。")
     picked = [r for r in rows if getattr(r, "internal_id", "") in (selected_ids or set())]
     auto_pick = not picked
     targets = (picked or list(rows))[:8]
@@ -1083,23 +1070,23 @@ def render_conflict_radar_block(rows: List[Any], selected_ids: Optional[set], ke
             diag = {}
         else:
             diag: Dict[str, Any] = {"warnings": []}
-            topic = str(st.session_state.get("submitted_req") or st.session_state.get("topic_in") or "").strip()
+            topic = str(state.get("submitted_req") or state.get("topic_in") or "").strip()
             try:
                 with st.spinner("压缩证据 → 单次模型分析 → 编号核验回填…"):
                     result = asyncio.run(academic.analyze_consensus_and_conflicts(
                         [_analysis_payload(row) for row in targets], storage, topic=topic,
                         diagnostics=diag, llm=make_llm(cfg)))
             except Exception as exc:  # noqa: BLE001 - UI 兜底，失败不污染旧结果
-                st.session_state["conflict_radar"] = None
+                state["conflict_radar"] = None
                 st.error(f"共识雷达失败：{type(exc).__name__}: {exc}")
             else:
-                st.session_state["conflict_radar"] = dict(
+                state["conflict_radar"] = dict(
                     result=result, auto=auto_pick,
                     note=f"未勾选文献，已自动取当前结果 Top {len(targets)}。" if auto_pick
                     else f"以勾选的 {len(targets)} 篇为分析样本。")
                 st.rerun()
 
-    payload = st.session_state.get("conflict_radar")
+    payload = state.get("conflict_radar")
     if not payload:
         return
     result = payload.get("result") or {}
@@ -1155,10 +1142,10 @@ def render_conflict_radar_block(rows: List[Any], selected_ids: Optional[set], ke
 
 def render_factcheck_block(rows: List[Any], selected_ids: Optional[set], key_prefix: str) -> None:
     """M4 功能 B：草稿引文体检。正则与越界判定 0 LLM，合法引用合并为 1 次批量核验。"""
+    state = analysis_state(key_prefix)
     st.markdown("---")
     with st.expander("🩺 草稿引文体检（核查 [1][2] 是否张冠李戴）", expanded=False):
-        st.caption("引用编号自动绑定当前结果顺序（勾选优先，未勾选取前 10 篇）。越界编号由代码 0 Token 判错，"
-                   "合法引用按篇取精准证据后合并为 1 次核验，模型给的坐标一律回查 SQLite。")
+        st.caption("按下方顺序核对引用编号。优先使用勾选的论文，未勾选时取前 10 篇。")
         picked = [r for r in rows if getattr(r, "internal_id", "") in (selected_ids or set())]
         bound = (picked or list(rows))[:10]
         if not bound:
@@ -1186,22 +1173,18 @@ def render_factcheck_block(rows: List[Any], selected_ids: Optional[set], key_pre
                             draft, [_analysis_payload(row) for row in bound], storage,
                             diagnostics=diag_fc, llm=make_llm(cfg)))
                 except Exception as exc:  # noqa: BLE001 - UI 兜底
-                    st.session_state["factcheck_result"] = None
+                    state["factcheck_result"] = None
                     st.error(f"引文体检失败：{type(exc).__name__}: {exc}")
                 else:
-                    st.session_state["factcheck_result"] = result_fc
+                    state["factcheck_result"] = result_fc
                     st.rerun()
 
-        report = st.session_state.get("factcheck_result")
+        report = state.get("factcheck_result")
         if not report:
             return
         stats_out = report.get("stats") or {}
         diag_fc = report.get("diagnostics") or {}
-        fc1, fc2 = st.columns([1, 5])
-        with fc1:
-            render_mascot("done", 72)
-        with fc2:
-            st.caption("🩺 体检完成：以下按草稿中的论断逐条给出判定；「未核验」结论请回原文确认后再引用。")
+        st.caption("🩺 体检完成。「未核验」的结论请回原文确认后再引用。")
         cols = st.columns(5)
         for column, (label, key) in zip(cols, (("论断", "claims"), ("完全支持", "完全支持"),
                                               ("过度推断", "部分支持/过度推断"),
@@ -1276,36 +1259,86 @@ def render_translate_block(text: str, key: str, label: str = "🌐 翻译为中�
         st.warning(f"⚠️ {res.get('reason') or '翻译暂不可用'}")
 
 
+def resolve_doi_seed(doi: str) -> tuple[str, str]:
+    """只查题名与摘要；不为生成检索词额外请求 PDF。"""
+    try:
+        match = asyncio.run(rv.lookup_paper_exact(
+            doi, storage=storage, limit=1, email=str(cfg.get("email") or ""),
+            pubmed_enabled=bool(ec.enable_pubmed), enrich_pdf=False,
+        ))
+    except Exception as exc:  # noqa: BLE001 - 可以继续手填标题 / 需求
+        logging.getLogger(__name__).warning("DOI 题录查询失败：%s", type(exc).__name__)
+        return "", ""
+    for item in match.get("candidates") or []:
+        if rv.normalize_doi(item.get("doi")) == doi:
+            return str(item.get("title") or "").strip(), str(item.get("abstract") or "").strip()
+    return "", ""
+
+
+def select_lookup_seed(row: ResultRow) -> None:
+    """回填两个输入框并切换标签。只有生成计划成功后才替换已提交的检索条件。"""
+    st.session_state["seed_doi_in"] = row.doi or ""
+    st.session_state["seed_title_in"] = row.title
+    st.session_state["search_tab"] = TAB_META
+
+
+def toggle_lookup_row(row: ResultRow) -> None:
+    rows = st.session_state["lookup_rows"]
+    if row.internal_id in rows:
+        del rows[row.internal_id]
+    else:
+        rows[row.internal_id] = row
+    st.session_state.pop("lookup_analysis", None)
+    st.session_state.pop("pdf_up_lookup", None)
+
+
+def render_lookup_workspace() -> None:
+    rows = st.session_state["lookup_rows"]
+    if not rows:
+        return
+    with st.container(border=True):
+        st.subheader(f"直查工作台 · {len(rows)} 篇", anchor="lf-workspace")
+        for idx, row in enumerate(rows.values(), 1):
+            info, action = st.columns([5, 1])
+            info.write(f"{idx}. {row.title}")
+            action.button("移出", key=f"lk_remove_{row.internal_id}",
+                          on_click=toggle_lookup_row, args=(row,))
+        papers = list(rows.values())
+        render_snowball_block(papers, set(rows), "lookup")
+        if auth.role != "guest_free":
+            with st.expander("更多分析 · 全文抽表、观点对比、引文体检"):
+                render_deep_extract_block(papers, set(rows), "lookup")
+                render_conflict_radar_block(papers, set(rows), "lookup")
+                render_factcheck_block(papers, set(rows), "lookup")
+
+
 def render_lookup_tab() -> None:
     """v1.6.1：精准查单篇。DOI / PMID / 标题直查，全程 0 次大模型调用。"""
-    term_popover("lookup", "❓ 0-LLM 精准直查是什么")
-    st.caption(
-        "输入 DOI、`https://doi.org/...` 链接、PMID（`PMID:12345678` 或纯数字）或论文标题，"
-        "一行一条（最多 5 条）。本地库命中直接返回；未命中并发查 OpenAlex + PubMed，"
-        "标题按归一化相似度打分，< 0.60 会醒目提示「未精确命中」。全程 0 LLM 调用。"
-    )
-    st.info(
-        "💡 **输入建议**：请直接输入**纯净的 DOI**（如 `10.1080/22221751.2024.2302837`）、"
-        "PMID 或**完整论文标题**；避免夹带「EMI 2024：」「文献 3」等前缀、编号或额外备注，"
-        "否则会因无法精确匹配而误报「未精确命中」。"
-    )
+    example = "10.1023/A:1010933404324"
     raw_queries = st.text_area(
-        "查询列表（一行一条）", key="lookup_input", height=120,
-        placeholder="例：\n10.1038/nature12373\nPMID:31641003\nNanodiamond thermometry in living cells",
+        "输入 DOI、PMID 或完整论文标题（每行一篇，最多 5 篇）", key="lookup_input", height=98,
+        placeholder=f"例如：{example}\n也可以直接粘贴 https://doi.org/… 链接",
+        help="建议直接粘贴 DOI（如 10.1080/22221751.2024.2302837）或完整标题，去掉编号和备注。",
     )
-    lc, bc = st.columns([1, 3])
-    with lc:
-        limit_pick = st.slider("每条返回候选数", 1, 10, 5, key="lookup_limit")
+    bc, demo = st.columns([1, 1])
     with bc:
-        clicked = st.button("🔎 精准直查", key="btn_lookup", width="stretch")
-    if clicked:
+        clicked = st.button("🔎 查找论文", key="btn_lookup", type="primary", width="stretch")
+    with demo:
+        use_example = st.button(
+            "试试示例：Random Forests", key="btn_lookup_example", width="stretch",
+            on_click=st.session_state.update,
+            args=({"lookup_input": example},), help="用示例 DOI 替换输入，并进行一次真实查询。",
+        )
+    with st.expander("查询设置"):
+        limit_pick = st.slider("每条返回候选数", 1, 10, 5, key="lookup_limit")
+    if clicked or use_example:
         queries = [line.strip() for line in str(raw_queries or "").splitlines() if line.strip()]
         if not queries:
             st.warning("请先输入至少一条 DOI / PMID / 标题。")
         else:
             diag_lk: Dict[str, Any] = {"warnings": []}
             try:
-                with st.spinner("本地库 → OpenAlex + PubMed 并发直查（0 LLM）…"):
+                with st.spinner("正在查询论文信息…"):
                     result_lk = asyncio.run(rv.lookup_papers_batch(
                         queries, storage=storage, limit=int(limit_pick), diagnostics=diag_lk,
                         email=str(cfg.get("email") or ""), pubmed_enabled=bool(ec.enable_pubmed),
@@ -1321,19 +1354,13 @@ def render_lookup_tab() -> None:
         return
     if int(report_lk.get("truncated") or 0):
         st.warning(f"单批上限 5 条，已截断 {report_lk['truncated']} 条。")
-    diag_lk = report_lk.get("diagnostics") or {}
-    st.caption(f"本次直查 0 次大模型调用 ｜ 远程检索 {'已用' if report_lk.get('used_remote') or diag_lk.get('used_remote') else '未用（本地命中）'}")
-    for query_result in report_lk.get("queries") or []:
+    for query_idx, query_result in enumerate(report_lk.get("queries") or []):
         st.markdown(f"#### 查询：`{str(query_result.get('query'))[:80]}`")
         if not query_result.get("exact_hit"):
-            lk_m1, lk_m2 = st.columns([1, 5])
-            with lk_m1:
-                render_mascot("empty", 96)
-            with lk_m2:
-                st.warning(str(query_result.get("message") or "未找到完全匹配文献，请核对候选。"))
-                st.caption("排查建议：直接粘贴纯净 DOI（如 `10.1038/nature12373`）或完整论文标题，"
-                           "去掉「EMI 2024：」等前缀编号再试一次。")
+            st.warning(str(query_result.get("message") or "未找到完全匹配文献，请核对候选。"))
+            st.caption("请用 DOI 或不带编号的完整标题重试。")
         for num, cand in enumerate(query_result.get("candidates") or [], 1):
+            widget_id = f"{query_idx}_{num}_{cand.get('paper_key')}"
             score = float(cand.get("match_score") or 0)
             badge = "🟢" if str(cand.get("match_label")) == "精确匹配" else (
                 "🟡" if str(cand.get("match_label")) == "高相似" else "⚪")
@@ -1359,10 +1386,10 @@ def render_lookup_tab() -> None:
                 with st.expander("摘要", expanded=False):
                     st.write(str(cand.get("abstract") or "（无摘要）"))
                     render_translate_block(str(cand.get("abstract") or ""),
-                                           key=f"lk_abs_{num}_{abs(hash(title)) % 99999}",
+                                           key=f"lk_abs_{widget_id}",
                                            label="🌐 翻译摘要为中文（按需，命中缓存 0 调用）")
                 row_cls = ResultRow(
-                    internal_id=str(cand.get("paper_key") or ""),
+                    internal_id=str(cand.get("paper_key") or make_paper_key(cand)),
                     title=title, year=cand.get("year"), journal=cand.get("journal"),
                     authors=list(cand.get("authors") or []), source=str(cand.get("source") or "lookup"),
                     doi=str(cand.get("doi") or "") or None,
@@ -1370,35 +1397,26 @@ def render_lookup_tab() -> None:
                     oa_pdf_url=str(cand.get("oa_pdf_url") or "") or None,
                 )
                 btn1, btn2, btn3 = st.columns(3)
-                if btn1.button("➕ 加入 Step 3 工作台", key=f"lk_add_{num}_{abs(hash(title)) % 99999}",
-                               width="stretch"):
-                    rows_now = list(st.session_state.get("rows") or [])
-                    if any(getattr(r, "internal_id", "") == row_cls.internal_id for r in rows_now):
-                        btn1.caption("已在工作台中，无需重复添加。")
-                    else:
-                        rows_now.append(row_cls)
-                        st.session_state["rows"] = rows_now
-                        btn1.success("已加入 Step 3 工作台（未精排列留空，可参与滚雪球 / 全文抽表 / 雷达 / 体检）。")
-                if btn2.button("🌱 设为种子以文找文", key=f"lk_seed_{num}_{abs(hash(title)) % 99999}",
-                               width="stretch"):
-                    if cand.get("doi"):
-                        st.session_state["seed_doi_in"] = str(cand["doi"])
-                    else:
-                        st.session_state["seed_title_in"] = title
-                    st.session_state["submitted_doi"] = str(cand.get("doi") or "")
-                    st.session_state["submitted_title"] = title
-                    st.toast("已设为种子：切到「填 DOI/标题找相似」标签页发起相似扩搜。")
-                if btn3.button("🧺 加入篮子", key=f"lk_basket_{num}_{abs(hash(title)) % 99999}",
-                               width="stretch", help="攒进左侧篮子，最后一并导出引文或打包全文"):
+                workspace = st.session_state["lookup_rows"]
+                added = row_cls.internal_id in workspace
+                full = len(workspace) >= citation_graph.MAX_SEEDS
+                btn1.button("✓ 已在下方工作台" if added else ("工作台已满" if full else "➕ 加入工作台追引"),
+                            key=f"lk_add_{widget_id}", width="stretch", disabled=added or full,
+                            on_click=toggle_lookup_row, args=(row_cls,))
+                btn2.button("🌱 用这篇找相似", key=f"lk_seed_{widget_id}", width="stretch",
+                            on_click=select_lookup_seed, args=(row_cls,))
+                saved = row_cls.internal_id in basket()
+                if btn3.button("✓ 已在文献篮子" if saved else "🧺 加入篮子", key=f"lk_basket_{widget_id}",
+                               disabled=saved, width="stretch", help="在左侧文献篮子里导出引文或打包全文"):
                     basket_add(row_cls, source="精准直查")
-                with st.expander("📎 标准引文（GB/T 7714 / APA 7）", expanded=False):
+                with st.expander("📎 简版引文（GB/T 7714 / APA 7）", expanded=False):
                     cc1, cc2 = st.columns(2)
                     with cc1:
                         st.caption("**GB/T 7714**")
-                        st.code(gbt7714_entry(row_cls, num), language=None)
+                        st.code(gbt7714_entry(row_cls, num), language=None, wrap_lines=True)
                     with cc2:
                         st.caption("**APA 7**")
-                        st.code(apa_entry(row_cls, num), language=None)
+                        st.code(apa_entry(row_cls, num), language=None, wrap_lines=True)
 
 
 def init_state() -> None:
@@ -1417,6 +1435,7 @@ def init_state() -> None:
         "bundle": None,
         "ranking": None,
         "rows": [],
+        "lookup_rows": {},
         "eval_cache": {},
         "feedback": {},
         "preset": "general",
@@ -1624,6 +1643,7 @@ if CLOUD_MODE:
 if CLOUD_MODE:
     if st.session_state.get("pool_released"):
         render_pool_left_screen()
+        render_guide("left")
         st.stop()
     _vip_for_gate = _vip_account()
     _pool = get_online_pool()
@@ -1635,6 +1655,7 @@ if CLOUD_MODE:
                          bypass=_bypass_queue, vip=_is_vip)
     if not _admit.get("admitted"):
         render_cloud_lobby(_pool.status())
+        render_guide("lobby")
         st.stop()
 
 auth: RuntimeAuth = resolve_runtime_auth(st.session_state)
@@ -1781,8 +1802,6 @@ with st.sidebar:
                         st.caption(f"吊销用 account_id：`{_out.get('account_id')}`")
                         st.code(str(_out.get("token")), language="text")
 
-        if auth.role == "guest_free":
-            st.caption("0-LLM 功能可用：精准查单篇 / 引文滚雪球 / 本地库检索。")
         if auth.notes:
             for _note in auth.notes[:3]:
                 st.caption("ℹ️ " + _note)
@@ -1820,6 +1839,7 @@ with st.sidebar:
 
     st.markdown("---")
 
+    seed_widget("preset_sel", st.session_state["preset"])
     st.selectbox(
         "视角预设",
         list(PERSPECTIVES.keys()),
@@ -2189,7 +2209,7 @@ with st.sidebar:
 st.markdown(
     """<style>
 @media (max-width: 768px) {
-  .block-container { padding: 1rem 0.7rem 2rem; max-width: 100%; }
+  .block-container { padding: 1rem 0.7rem 8rem; max-width: 100%; }
   [data-testid="stHorizontalBlock"] { flex-wrap: wrap; gap: 0.3rem; }
   [data-testid="stButton"] button,
   [data-testid="stDownloadButton"] button,
@@ -2206,17 +2226,11 @@ st.markdown(
 # --------------------------------------------------------------------------- #
 # Step 1：种子与需求（双入口：上传文件 / 输入 DOI·标题）
 # --------------------------------------------------------------------------- #
-st.header("Step 1 · 种子与需求")
-
-tab_file, tab_lookup, tab_meta, tab_topic = st.tabs(
-    ["📄 传全文找相似", "🎯 查指定单篇（0 LLM）", "🔗 填 DOI/标题找相似", "🧭 按主题/大纲找文献"]
-)
-st.markdown(
-    '<div class="lf-mode-hint">'
-    '<span>📥 <strong>用种子文献扩搜相似文献</strong>（📄 传全文 / 🔗 填 DOI·标题 / 🧭 主题大纲）：以一篇文献或主题为参照，扩搜同方向的相似文献并做结构化对比</span>'
-    '<span>🎯 <strong>查指定单篇（0 LLM）</strong>：凭 DOI / PMID / 标题<strong>精准查出这一篇</strong>，全程不调用大模型，查到后可加入工作台或篮子</span>'
-    '</div>',
-    unsafe_allow_html=True,
+st.header("Step 1 · 查论文，找相关研究")
+tab_lookup, tab_meta, tab_file, tab_topic = st.tabs(
+    [TAB_LOOKUP, TAB_META, TAB_FILE, TAB_TOPIC],
+    default=TAB_LOOKUP if auth.role == "guest_free" else TAB_FILE,
+    key="search_tab", on_change="rerun",
 )
 with tab_file:
     upload = st.file_uploader(
@@ -2230,21 +2244,6 @@ with tab_file:
         if st.session_state.get("parsed_src") == "upload":
             st.session_state["parsed"] = None
             st.session_state["parsed_src"] = None
-        with st.container(border=True):
-            hm1, hm2 = st.columns([1, 3.2])
-            with hm1:
-                render_mascot("hero", 132)
-            with hm2:
-                st.markdown(
-                    '<div class="lf-hero-title">🎓 你好，我是 lit 学士猫！</div>'
-                    '<div class="lf-hero-desc">上传一篇样本文献（PDF / txt / md），我来帮你扩搜同方向的可借鉴文献并按列抽表；不传文件也行，切到上方标签页可直接填 DOI / 标题或按主题生成大纲。</div>'
-                    '<div class="lf-hero-pills">'
-                    '<span class="lf-pill lf-pill-journal">✦ 以文找文</span>'
-                    '<span class="lf-pill lf-pill-oa">🎯 0-LLM 精准直查</span>'
-                    '<span class="lf-pill lf-pill-score">🧺 文献篮子批导出</span>'
-                    '</div>',
-                    unsafe_allow_html=True,
-                )
     else:
         _up_bytes = upload.getvalue()
         _is_pdf = str(upload.name or "").lower().endswith(".pdf")
@@ -2260,8 +2259,7 @@ with tab_file:
             else:
                 parsed_doc = _parse_uploaded(upload.name, _up_bytes)
                 st.session_state["parsed"] = parsed_doc
-                if not CLOUD_MODE:
-                    st.session_state["parsed_src"] = "upload"
+                st.session_state["parsed_src"] = "upload"
         else:
             parsed_doc = _parse_uploaded(upload.name, _up_bytes)
             st.session_state["parsed"] = parsed_doc
@@ -2281,19 +2279,19 @@ with tab_file:
 
 with tab_lookup:
     render_lookup_tab()
+    render_lookup_workspace()
 
 with tab_meta:
+    st.caption("DOI 和论文标题任选一项。")
     c1, c2 = st.columns(2)
     with c1:
-        seed_doi_in = st.text_input("种子 DOI", placeholder="10.1038/nature12373", key="seed_doi_in")
+        seed_doi_in = st.text_input("DOI 或 DOI 链接", placeholder="10.1023/A:1010933404324", key="seed_doi_in")
     with c2:
-        seed_title_in = st.text_input("种子标题（可选，用于反查 DOI）", key="seed_title_in")
+        seed_title_in = st.text_input("论文标题", placeholder="Random Forests", key="seed_title_in")
 
 with tab_topic:
-    st.caption(
-        "给主题或拟定题目，自动生成写作大纲；每节自带英文检索词与虚拟锚点，"
-        "召回与精排都按节独立进行，最后统一编号。"
-    )
+    st.caption("根据主题生成可编辑的大纲，再为每节匹配文献。" +
+               ("使用此功能需要邀请码或自己的 API Key。" if auth.role == "guest_free" else ""))
     topic_in = st.text_input(
         "主题 / 拟定题目",
         key="topic_in",
@@ -2354,34 +2352,27 @@ with tab_topic:
                         st.session_state.pop(key, None)
                     st.rerun()
 
-req_in = st.text_area(
-    "检索需求（写清方法 / 数据要求）",
-    height=100,
-    key="req_in",
-    placeholder="例：找活细胞内纳米尺度温度测量研究，要求使用荧光纳米金刚石、报告温度分辨率、给出细胞数与对照条件。",
-)
-
-st.markdown("**参考方向（单轴对齐）**")
-dir_col1, dir_col2 = st.columns([3, 2])
-with dir_col1:
-    picked_dirs = st.multiselect(
-        "参考方向（多选：只对齐这些轴，剥离原论文背景）",
-        DIRECTION_LABELS,
-        key="ref_dirs",
-        help="选中「研究方法与模型 / 实验与队列设计 / 数据集与特征」时，会自动提高关键词与引文配额、降低 S2 相似推荐占比。",
+# 复用同一组控件；切换到直查或大纲时，将它们留在上传页，保留尚未提交的输入。
+with tab_meta if tab_meta.open else tab_file:
+    req_in = st.text_area(
+        "你想找什么样的研究？（选填）", height=86, key="req_in",
+        placeholder="例如：使用随机森林，且在独立数据集上验证过的研究，不限疾病种类。",
     )
-with dir_col2:
-    dir_extra = st.text_input("补充方向（可选）", key="dir_extra", placeholder="如：迁移到 ICU 连续监测")
-dirs: List[str] = list(picked_dirs)
-if dir_extra.strip():
-    dirs.append(dir_extra.strip())
-if dirs:
-    st.caption(
-        "定向模式：" + "、".join(dirs) + "。粗排将改用 HyDE 虚拟锚点，只按这些方向打分。"
-    )
+    with st.expander("指定参考方向（可选）", expanded=bool(st.session_state.get("ref_dirs"))):
+        picked_dirs = st.multiselect(
+            "参考方向（可多选）", DIRECTION_LABELS, key="ref_dirs",
+            help="例如只选研究方法与模型，就能跨领域寻找使用类似方法的论文。",
+        )
+        dir_extra = st.text_input("补充方向（可选）", key="dir_extra", placeholder="如：迁移到 ICU 连续监测")
+    dirs = list(picked_dirs)
+    if dir_extra.strip():
+        dirs.append(dir_extra.strip())
+    if dirs:
+        st.caption("只关注：" + "、".join(dirs))
+    generate_plan = st.button("① 生成检索计划", type="primary", key="btn_plan")
 
-if st.button("① 生成检索计划", type="primary", key="btn_plan"):
-    parsed = st.session_state.get("parsed")
+if generate_plan:
+    parsed = st.session_state.get("parsed") if tab_file.open else None
     doc = parsed if isinstance(parsed, ParsedDocument) else ParsedDocument(filename="")
     if doc.error:
         st.error(f"上传文件解析失败：{doc.error}")
@@ -2389,23 +2380,24 @@ if st.button("① 生成检索计划", type="primary", key="btn_plan"):
         st.error("检测到扫描版 PDF，无文本层：请改用 DOI / 标题入口，或先 OCR 再上传。")
     else:
         clean_text = doc.clean_text if doc.ok else ""
-        doc_doi = (doc.doi or "").strip()
-        seed_doi = seed_doi_in.strip() or doc_doi
-        seed_title = seed_title_in.strip() or ("" if seed_doi else (doc.title or "").strip())
+        seed_doi = rv.normalize_doi(seed_doi_in if tab_meta.open else doc.doi)
+        seed_title = (seed_title_in if tab_meta.open else (doc.title or "")).strip()
+        if seed_doi and not seed_title and not clean_text:
+            with st.spinner("正在通过 DOI 查找论文标题和摘要…"):
+                seed_title, clean_text = resolve_doi_seed(seed_doi)
         req = req_in.strip()
         # v2.0：勾选「其他（自定义视角）」时，把自定义特征并入检索需求（其余预设界面保持简洁）
         if st.session_state.get("preset") == "other":
             custom_feat = str(st.session_state.get("custom_perspective") or "").strip()
             if custom_feat:
                 req = (req + "\n自定义研究视角特征：" + custom_feat).strip()
-        if not req and clean_text:
-            axis = "、".join(dirs) if dirs else "方法与数据要素"
-            req = f"以上传的样本文献为参照，按「{axis}」方向检索可借鉴的文献。"
-        if not req:
-            st.error("请填写检索需求，或上传 / 填写样本文献作为参照")
-        elif not (seed_doi or seed_title or clean_text):
-            st.error("请至少提供一项种子信息：上传文件、DOI 或标题")
+        if not (seed_doi or seed_title or clean_text):
+            st.error("请填写 DOI 或完整论文标题。" if tab_meta.open else "请先上传一篇论文，或切换至「DOI / 标题找相似」。")
+        elif not (req or seed_title or clean_text):
+            st.warning("暂时查不到这条 DOI 的题录。请核对 DOI 后重试，或补充论文标题、检索需求中的任意一项。")
         else:
+            if not req:
+                req = seed_title or clean_text[:300]
             with st.spinner("解析种子并生成检索计划…"):
                 try:
                     plan = asyncio.run(
@@ -2432,10 +2424,7 @@ if st.button("① 生成检索计划", type="primary", key="btn_plan"):
                     st.session_state["stage"] = 2
                     st.session_state["diag"] = {}
                     st.session_state["eval_columns"] = []
-                    for key in (
-                        "plan_query", "plan_anchor", "plan_ignore", "plan_hyde",
-                        "f_ymin", "f_ymax", "f_abs", "f_lang", "f_minc",
-                    ):
+                    for key in (*PLAN_INPUTS, "seed_draft"):
                         st.session_state.pop(key, None)
                     # v2.3.3：换种子同样要清大纲控件与下游旧结论（同一缺陷的另一入口）
                     clear_outline_widgets()
@@ -2446,12 +2435,23 @@ if st.button("① 生成检索计划", type="primary", key="btn_plan"):
 # --------------------------------------------------------------------------- #
 # Step 2：人工确认检索式 / 硬条件 / 抽取列
 # --------------------------------------------------------------------------- #
-if st.session_state["stage"] >= 2 and st.session_state.get("plan") is not None:
+show_seed = tab_file.open or tab_meta.open
+# 切到直查或大纲时 Streamlit 会回收未渲染的控件，暂存一次，返回时再回填。
+if not st.session_state.get("plan"):
+    st.session_state.pop("seed_draft", None)
+elif not show_seed and "seed_draft" not in st.session_state:
+    st.session_state["seed_draft"] = {
+        key: st.session_state[key] for key in (*PLAN_INPUTS, "draft_seed") if key in st.session_state
+    }
+elif show_seed:
+    st.session_state.update(st.session_state.pop("seed_draft", {}))
+if show_seed and st.session_state["stage"] >= 2 and st.session_state.get("plan") is not None:
     st.markdown("---")
-    st.header("Step 2 · 人工确认检索式 / 硬条件 / 抽取列")
+    st.header("Step 2 · 确认检索词和筛选条件", anchor="lf-plan")
     plan = st.session_state["plan"]
-
-    plan_query = st.text_area("检索式 query（可编辑）", value=plan.query, key="plan_query", height=80)
+    st.caption("参考论文：" + (plan.seed_title or plan.seed_doi or "已上传的文献"))
+    seed_widget("plan_query", plan.query)
+    plan_query = st.text_area("检索词（可编辑）", key="plan_query", height=80)
     st.caption("关键词：" + "、".join(plan.keywords[:12]))
     hc = plan.hard_filters
     # LLM 给的年份/语言只作为「建议」展示，不预填进控件：
@@ -2461,7 +2461,7 @@ if st.session_state["stage"] >= 2 and st.session_state.get("plan") is not None:
 
     # v2.0：进阶口径与硬过滤整体收进折叠面板，降低 Step 2 视觉负担（读写逻辑不变）
     plan_dirs = list(_plan_get(plan, "reference_directions", []) or [])
-    with st.expander("⚙️ 进阶口径与硬过滤（可选，默认不限）", expanded=bool(plan_dirs)):
+    with st.expander("⚙️ 年份、语言和更多筛选条件", expanded=bool(plan_dirs)):
         c_year, c3, c4, c5 = st.columns([2.2, 1, 1.2, 1])
         with c_year:
             st.caption("文献年份（0 = 不限）")
@@ -2485,7 +2485,8 @@ if st.session_state["stage"] >= 2 and st.session_state.get("plan") is not None:
             seed_widget("f_lang", str(ec.language or ""))
             f_lang = st.text_input("语言(如 en，留空=不限)", key="f_lang")
         with c5:
-            f_minc = st.number_input("最少被引", value=0, key="f_minc")
+            seed_widget("f_minc", 0)
+            f_minc = st.number_input("最少被引", min_value=0, key="f_minc")
 
         # 硬条件控件 -> EngineConfig 回写（与侧边栏 AI 调参共用同一份配置）
         ec.year_min = int(f_ymin) or None
@@ -2506,23 +2507,23 @@ if st.session_state["stage"] >= 2 and st.session_state.get("plan") is not None:
             f"定向对齐 · 保留轴 / 剥离轴 / 虚拟锚点{'（已启用）' if plan_dirs else '（未指定参考方向时为空）'}",
             expanded=bool(plan_dirs),
         ):
+            seed_widget("plan_anchor", _plan_get(plan, "anchor_focus", ""))
+            seed_widget("plan_ignore", _plan_get(plan, "ignore_context", ""))
+            seed_widget("plan_hyde", _plan_get(plan, "hyde_anchor_text", ""))
             plan_anchor = st.text_area(
-                "保留轴（要对齐）",
-                value=_plan_get(plan, "anchor_focus", ""),
+                "希望相似的特征",
                 key="plan_anchor",
                 height=70,
                 help="严格属于参考方向的核心特征，检索与打分只对齐这里。",
             )
             plan_ignore = st.text_area(
-                "剥离轴（不绑定）",
-                value=_plan_get(plan, "ignore_context", ""),
+                "可以忽略的特征",
                 key="plan_ignore",
                 height=70,
                 help="样本文献中不需要对齐的背景领域 / 病种 / 研究对象。",
             )
             plan_hyde = st.text_area(
-                "虚拟锚点摘要（HyDE，可微调）",
-                value=_plan_get(plan, "hyde_anchor_text", ""),
+                "理想论文的示例摘要（HyDE，可编辑）",
                 key="plan_hyde",
                 height=150,
                 help="非空时粗排查询向量改用它，跨领域但同方向的文献也能拿高粗排分。",
@@ -2532,7 +2533,7 @@ if st.session_state["stage"] >= 2 and st.session_state.get("plan") is not None:
         st.caption(
             "ℹ️ LLM 建议（**未生效**）：年份 "
             f"{llm_ymin or '不限'}–{llm_ymax or '不限'}，语言 {llm_lang or '不限'}。"
-            "这类条件会显著减少召回，需要限制时请手动在「⚙️ 进阶口径与硬过滤」中填入。"
+            "需要限制时请在「年份、语言和更多筛选条件」中填写。"
         )
 
     plan_dirs = list(_plan_get(plan, "reference_directions", []) or [])
@@ -2543,7 +2544,7 @@ if st.session_state["stage"] >= 2 and st.session_state.get("plan") is not None:
 
     st.caption(f"抽取列（左侧可改）：{'、'.join(columns) if columns else '未设置'}")
 
-    if st.button("② 召回并精排", type="primary", key="btn_retrieve"):
+    if st.button("② 检索并排序", type="primary", key="btn_retrieve"):
         # 硬条件统一来自 EngineConfig（上面的控件已回写），只额外补「最少被引」
         filters: Dict[str, object] = ec.hard_filters()
         if f_minc:
@@ -2625,25 +2626,21 @@ if st.session_state["stage"] >= 2 and st.session_state.get("plan") is not None:
 # Step 3：结构化对比表
 # --------------------------------------------------------------------------- #
 if (
-    st.session_state["stage"] >= 3
+    show_seed and st.session_state["stage"] >= 3
     and st.session_state.get("bundle") is not None
     and st.session_state.get("ranking") is not None
 ):
     st.markdown("---")
-    st.header("Step 3 · 结构化对比表")
+    st.header("Step 3 · 结构化对比表", anchor="lf-results")
     if st.session_state.get("rerank_notice"):
         st.success(st.session_state.pop("rerank_notice"))
     bundle = st.session_state["bundle"]
     counts = st.session_state["last_counts"]
     diag: Dict[str, Any] = st.session_state.get("diag") or {}
-    s3c1, s3c2 = st.columns([1, 7])
-    with s3c1:
-        render_mascot("done", 84)
-    with s3c2:
-        st.caption(
-            "召回：" + " · ".join(f"{k} {v}" for k, v in counts.items())
-            + f" ｜ 去重后候选池 {len(bundle.candidates)} 篇"
-        )
+    st.caption(
+        "召回：" + " · ".join(f"{k} {v}" for k, v in counts.items())
+        + f" ｜ 去重后候选池 {len(bundle.candidates)} 篇"
+    )
 
     rows = st.session_state["rows"]
     # P5：明确告知「池子多大、评估了多少」，避免把 Top N 当成总召回量
@@ -2663,16 +2660,7 @@ if (
 
     if not rows:
         render_diagnosis(diag, expand=True)
-        ne1, ne2 = st.columns([1, 5])
-        with ne1:
-            render_mascot("empty", 110)
-        with ne2:
-            st.info(
-                "没有可展示的条目，因此跳过了结果表渲染。"
-                "上方的诊断详情里有每一步的损耗，能直接看出是接口 0 返回还是硬过滤筛空。"
-            )
-            st.caption("🔍 温和排查建议：放宽年份 / 语言硬过滤、去掉「必须有摘要」，"
-                       "或调高「OpenAlex 单页条数」后再点「② 召回并精排」重试。")
+        st.info("没有找到符合条件的论文。请放宽筛选条件后再点「检索并排序」。")
     elif diag.get("severity") in ("error", "warning"):
         render_diagnosis(diag, expand=True)
 
@@ -2846,15 +2834,10 @@ if (
                             )
                             st.rerun()
             with c2:
-                st.caption(
-                    "Rocchio：q_new = q_old + "
-                    f"{float(ec.rocchio_pos_weight):g} × mean(v_pos) − "
-                    f"{float(ec.rocchio_neg_weight):g} × mean(v_neg)"
-                    "（权重可在左侧 AI 调参中修改）。仅对『新进入 Top N 且尚未评估』的文献补跑 LLM 精排。"
-                )
+                st.caption("按你的反馈重新排序。只有新进入前列且尚未评估的论文需要补充分析。")
 
             st.markdown("---")
-            st.subheader("导出（仅导出上表中勾选的行）")
+            st.subheader("导出（仅导出上表中勾选的行）", anchor="lf-export")
             selected_ids = (
                 set(edited.loc[edited["导出"] == True, "internal_id"].tolist())  # noqa: E712 - 显式比较 bool
                 if len(edited)
@@ -2987,11 +2970,7 @@ with tab_topic:  # v2.0：大纲区块收进「按主题/大纲找文献」标�
         outline_plan = st.session_state.get("outline_plan")
         if outline_plan is not None:
             st.markdown("---")
-            st.header("Step 2 · 大纲人工把关")
-            st.caption(
-                "每节的标题、写作要点、文献倾向与英文检索词都直接决定召回与精排结果，"
-                "可以逐节修改、删除或新增后再开跑。"
-            )
+            st.header("Step 2 · 确认大纲", anchor="lf-outline")
             draft: List[Dict[str, Any]] = list(st.session_state.get("outline_draft") or [])
             if not draft:
                 st.warning("大纲章节为空：请回到 Step 1 重新生成，或在下方新增一节。")
@@ -3221,7 +3200,7 @@ with tab_topic:  # v2.0：大纲区块收进「按主题/大纲找文献」标�
         and st.session_state.get("outline_plan") is not None
     ):
         st.markdown("---")
-        st.header("Step 3 · 分节文献配置")
+        st.header("Step 3 · 分节文献配置", anchor="lf-sections")
         outline_plan = st.session_state["outline_plan"]
         outline_rows: List[Any] = list(st.session_state.get("outline_rows") or [])
         outline_bundle = st.session_state.get("outline_bundle")
@@ -3352,3 +3331,9 @@ with tab_topic:  # v2.0：大纲区块收进「按主题/大纲找文献」标�
         if outline_diag:
             with st.expander("分区召回与精排诊断"):
                 render_diagnosis(outline_diag, expand=True)
+
+
+guide_page = next((name for tab, name in (
+    (tab_lookup, "lookup"), (tab_meta, "meta"), (tab_file, "file"), (tab_topic, "topic")
+) if tab.open), "lookup" if auth.role == "guest_free" else "file")
+render_guide(guide_page, free=auth.role == "guest_free")

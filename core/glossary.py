@@ -46,7 +46,7 @@ GLOSSARY: Dict[str, Dict[str, str]] = {
     "lookup": {
         "term": "0-LLM 精准直查",
         "plain": "不消耗大模型额度，直接按 DOI / PMID / 标题精确查出指定文献。",
-        "tip": "查到后自动同步进工作台，可再参与滚雪球、抽表、雷达等分析。",
+        "tip": "查到后点「加入工作台追引」查看引用关系，或加入文献篮子批量导出。",
     },
     "embedding": {
         "term": "语义 Embedding",
